@@ -58,7 +58,9 @@ export function choiceText(rec: TerminalRecord, preview: Preview | null, preview
   const short = rec.session ? ' ' + rec.session.slice(0, 8) : '';
   const title = named ?? `${appName(rec.app)} conversation${short}`;
   let detail: string;
-  if (missing) {
+  if (rec.resumeFailedAt) {
+    detail = 'could not be resumed last time (the agent found no such conversation) — left unticked';
+  } else if (missing) {
     detail = 'conversation not found on this machine — left unticked';
   } else if (preview?.lastPrompt) {
     detail = '> ' + oneLine(preview.lastPrompt);
@@ -67,5 +69,5 @@ export function choiceText(rec: TerminalRecord, preview: Preview | null, preview
   } else {
     detail = '';
   }
-  return { title, detail, picked: !missing };
+  return { title, detail, picked: !missing && !rec.resumeFailedAt };
 }

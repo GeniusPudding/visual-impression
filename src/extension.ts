@@ -19,6 +19,10 @@ import {
   restorable,
   setStateDir,
   layoutOfPlan,
+  layoutToken,
+  resolveLayoutTabs,
+  knownLayoutTokens,
+  closeDeadRecords,
   mergeLayout,
   planByLayout,
   Placement,
@@ -26,6 +30,9 @@ import {
   writeIndex,
   keyForPid,
   findRecord,
+  markResumeFailed,
+  lastActivity,
+  openAtLastClose,
 } from './store';
 import { PaneProbe, autoReadVerdict, probeGroups, sameTerminals } from './layout';
 import {
@@ -33,7 +40,10 @@ import {
   PENDING_HANDOFF_KEY,
   PendingHandoff,
   handoffCommand,
+  ModeWatch,
   handoffEnv,
+  inheritedSessionEnv,
+  resumeRefused,
   needsReset,
   parseHandoff,
   resetCommand,
@@ -45,15 +55,18 @@ import {
   startupOffer,
 } from './handoff';
 import { FocusRequest, PENDING_FOCUS_KEY, PendingFocus, focusPending, parseFocus, pickTerminalKey } from './focus';
-import { invalidateProcessCache, listProcesses } from './procs';
-import { SHELL_READY_TIMEOUT_MS, whenReady } from './ready';
-import { codexThreadName, invalidateRolloutCache, listRollouts, resolveTerminal, settleCodexSessions } from './resolve';
+import { Proc, invalidateProcessCache, isShellAlive, isShellIdle, listProcesses } from './procs';
+import { SHELL_READY_TIMEOUT_MS, waitQuiet, whenReady } from './ready';
+import { codexThreadName, invalidateRolloutCache, listRollouts, resolveTerminal, settleCodexSessions, liveClaudeSessions } from './resolve';
 import type { Resolved } from './resolve';
 import { conversationExists, getPreview, oneLine } from './preview';
 import { choiceText, noSessionNote } from './choice';
 
-/** Terminals this window created, so a scan can tell them from a stale record. */
+/** Terminals this window owns, so a scan can tell them from another window's records. */
 const liveKeys = new WeakMap<vscode.Terminal, string>();
+const ownedKeys = new Set<string>();
+/** Terminals currently executing a command, reported by shell integration. */
+const executingTerminals = new WeakSet<vscode.Terminal>();
 let timer: NodeJS.Timeout | undefined;
 let scanning = false;
 /** Commands seen before the terminal had a record; the next scan attaches them. */
@@ -69,12 +82,31 @@ export function activate(context: vscode.ExtensionContext): void {
       handleUri: (uri) => void (uri.path === '/focus' ? onFocusUri(context, folder, uri) : onHandoffUri(context, folder, uri)),
     }),
   );
+  // A server started from inside a Claude Code session would make every Claude in its terminals
+  // a child of that session: no transcript, nothing to restore. New terminals get a clean slate.
+  const inherited = inheritedSessionEnv(process.env);
+  if (inherited.length) {
+    // The collection can replace a variable but not unset one; Claude reads an empty marker as
+    // none (checked against 2.1.278: transcript saved, session record written).
+    for (const key of inherited) {
+      context.environmentVariableCollection.replace(key, '');
+    }
+    context.environmentVariableCollection.description =
+      'Visual Impression: this VS Code server was started from inside a Claude Code session; its marker is kept out of terminals so conversations started here are saved.';
+    void vscode.window.showWarningMessage(
+      'Visual Impression: this VS Code server was started from inside a Claude Code session, so conversations in its terminals were not being saved and cannot be restored. New terminals are fixed; open terminals have to be reopened.',
+    );
+  } else {
+    context.environmentVariableCollection.clear();
+  }
   if (!folder) {
     return; // no folder open: nothing to key an index to
   }
 
   setStateDir(cfg('stateDirectory', ''));
   migrateLegacyIndex(folder);
+  // Before anything here writes to the index: when the window before this one went away.
+  previousEnd = lastActivity(readIndex(folder));
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('visualImpression.stateDirectory')) {
@@ -103,7 +135,17 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.window.onDidOpenTerminal(() => scheduleScan(folder, 2500)),
     vscode.window.onDidCloseTerminal((t) => onClosed(folder, t)),
     vscode.window.onDidChangeActiveTerminal(() => scheduleScan(folder, 1500)),
-    vscode.window.onDidStartTerminalShellExecution((e) => void onShellExecution(folder, e)),
+    vscode.window.onDidStartTerminalShellExecution((e) => {
+      executingTerminals.add(e.terminal);
+      void onShellExecution(folder, e);
+      // The command may be an agent: look again once it has had time to publish its conversation,
+      // rather than at the next poll -- a window closed in between would have it down as a shell.
+      scheduleScan(folder, 4000);
+    }),
+    vscode.window.onDidEndTerminalShellExecution((e) => {
+      executingTerminals.delete(e.terminal);
+      scheduleScan(folder, 1500);
+    }),
     { dispose: () => timer && clearTimeout(timer) },
   );
 
@@ -113,42 +155,58 @@ export function activate(context: vscode.ExtensionContext): void {
   status.command = 'visualImpression.restoreTerminals';
   context.subscriptions.push(status);
 
-  // Mark anything still open from the previous run as closed: the window is
-  // starting, so by definition none of it survived.
-  closeAllStale(folder);
-
   startPolling(folder, context);
   const handed = takePendingHandoff(context, folder);
 
-  // The prompt must not wait for a scan. Resolving which agent is in which
-  // terminal costs a PowerShell start-up -- over a second -- and the prompt
-  // does not need the answer: it only needs to know which terminals are on
-  // screen, which VS Code can say in milliseconds. A window reload reconnects
-  // its terminals under their original pids, and closeAllStale has just marked
-  // those records closed, so without that check a live conversation would be
-  // offered back into a second terminal.
+  // Wait for reconnected persistent ptys (especially over Remote SSH / Tunnel)
+  // to finish arriving, then close only records whose shells are actually gone
+  // from this machine before offering to restore. A shell still alive on the
+  // host belongs either to another open window or to a terminal still
+  // reconnecting, and must not be duplicated.
   void (async () => {
-    await new Promise((r) => setTimeout(r, 800)); // let reconnected ptys report a pid
+    const remote = Boolean(vscode.env.remoteName);
+    await waitQuiet(
+      (fire) => vscode.window.onDidOpenTerminal(() => fire()),
+      remote ? 1500 : 800,
+      remote ? 600 : 400,
+      remote ? 5000 : 2500,
+    );
+    await reconcileStale(folder);
     await offerRestoreOnStartup(folder, handed);
   })();
-  scheduleScan(folder, 1500);
+  scheduleScan(folder, vscode.env.remoteName ? 2500 : 1500);
 }
 
+/** When the previous window on this folder went away; what was open then is what gets ticked. */
+let previousEnd: number | undefined;
+/** Closes waiting to be confirmed as the user's own, by key. */
+const userCloseTimers = new Map<string, NodeJS.Timeout>();
+
 export function deactivate(): void {
+  // A terminal that closed moments ago closed with the window, not by hand.
+  for (const timer of userCloseTimers.values()) {
+    clearTimeout(timer);
+  }
+  userCloseTimers.clear();
   const folder = workspaceFolder();
-  if (!folder) {
+  if (!folder || !ownedKeys.size) {
     return;
   }
   // Best effort: VS Code gives deactivate a short, unenforced window, so this
-  // does one synchronous pass and no process lookups.
+  // does one synchronous pass and no process lookups. Only close terminals
+  // this window owned, never another open window's or `source: 'hub'` ones.
   const ix = readIndex(folder);
   const now = new Date().toISOString();
+  let touched = false;
   for (const t of ix.terminals) {
-    if (!t.closedAt) {
+    if (!t.closedAt && t.source !== 'hub' && ownedKeys.has(t.key)) {
       t.closedAt = now;
+      touched = true;
     }
   }
-  writeIndex(ix);
+  if (touched) {
+    writeIndex(ix);
+  }
 }
 
 function workspaceFolder(): string | undefined {
@@ -300,10 +358,15 @@ function typeInto(term: vscode.Terminal, text: string, execute: boolean): void {
 
 /**
  * Type the line that starts an agent. With shell integration the line is the agent's alone and
- * the terminal reset is typed only after an exit that was not clean (a crash, a kill), which the
- * integration reports; without it the reset rides on the line, since nobody will hear the exit.
+ * the terminal reset is typed only after an agent that left the terminal in a broken mode (a crash,
+ * a kill), which reading its output tells; without it the reset rides on the line, since nobody will hear the exit.
  */
-function typeAgentLine(term: vscode.Terminal, build: (inlineReset: boolean) => string, shell: ShellKind): void {
+function typeAgentLine(
+  term: vscode.Terminal,
+  build: (inlineReset: boolean) => string,
+  shell: ShellKind,
+  onRefused?: () => void,
+): void {
   const ready = whenReady(
     Boolean(term.shellIntegration),
     (fire) => vscode.window.onDidChangeTerminalShellIntegration((e) => e.terminal === term && fire()),
@@ -316,24 +379,57 @@ function typeAgentLine(term: vscode.Terminal, build: (inlineReset: boolean) => s
     const inlineReset = !term.shellIntegration;
     term.sendText(build(inlineReset), true);
     if (!inlineReset) {
-      resetAfterExit(term, shell);
+      resetAfterExit(term, shell, onRefused);
     }
   });
 }
 
-/** Once the first command in the terminal (the agent's) ends, type the reset unless it ended cleanly. */
-function resetAfterExit(term: vscode.Terminal, shell: ShellKind): void {
+/** How long the end of a command waits for the last of its output to be read. */
+const OUTPUT_DRAIN_MS = 500;
+
+/**
+ * Once the first command in the terminal (the agent's) ends, type the reset if the agent left the
+ * terminal in a mode a shell cannot live with. Its output is read as it runs to know that; an exit
+ * code alone cannot tell a crashed full-screen agent from one that printed an error and left.
+ */
+function resetAfterExit(term: vscode.Terminal, shell: ShellKind, onRefused?: () => void): void {
   const subs: vscode.Disposable[] = [];
   const done = (): void => subs.forEach((s) => s.dispose());
+  let watch: ModeWatch | undefined;
+  let reading: Promise<void> = Promise.resolve();
+  let head = ''; // the first of what the agent printed: a refusal to resume comes at once
   subs.push(
+    vscode.window.onDidStartTerminalShellExecution((e) => {
+      if (e.terminal !== term || watch) {
+        return;
+      }
+      const w = (watch = new ModeWatch());
+      reading = (async () => {
+        try {
+          for await (const data of e.execution.read()) {
+            w.feed(data);
+            if (head.length < 8192) {
+              head += data;
+            }
+          }
+        } catch {
+          // a stream that breaks leaves what was seen so far
+        }
+      })();
+    }),
     vscode.window.onDidEndTerminalShellExecution((e) => {
       if (e.terminal !== term) {
         return;
       }
       done();
-      if (needsReset(e.exitCode) && !term.exitStatus) {
-        term.sendText(resetCommand(shell), true);
-      }
+      void Promise.race([reading, new Promise((r) => setTimeout(r, OUTPUT_DRAIN_MS))]).then(() => {
+        if (e.exitCode !== 0 && resumeRefused(head)) {
+          onRefused?.();
+        }
+        if (needsReset(e.exitCode, watch?.left) && !term.exitStatus) {
+          term.sendText(resetCommand(shell), true);
+        }
+      });
     }),
     vscode.window.onDidCloseTerminal((t) => t === term && done()),
   );
@@ -370,34 +466,54 @@ async function scan(folder: string): Promise<void> {
   try {
     invalidateProcessCache();
     invalidateRolloutCache();
+    // No process table, no scan. A failed listing (PowerShell slow or refused on a busy host)
+    // reads as "nothing runs anywhere": every agent terminal would go down as a plain shell and
+    // every other window's record as dead.
+    if (!(await listProcesses()).length) {
+      return;
+    }
 
-    const ix = readIndex(folder);
-    const now = new Date().toISOString();
-    const seen = new Set<string>();
-
-    const live: {
+    // Async inspection first; the index is read and written synchronously
+    // afterwards with no `await` in between so concurrent writers (layout
+    // saves, shell executions, external hub updates) are never clobbered.
+    const snapshot: {
       term: vscode.Terminal;
       pid: number;
       key: string;
       cwd: string;
+      order: number;
       r: Resolved;
       started: string | undefined;
-      rec: TerminalRecord | undefined;
     }[] = [];
-    for (const term of vscode.window.terminals) {
+    const seen = new Set<string>();
+    const terminals = vscode.window.terminals;
+    for (let idx = 0; idx < terminals.length; idx++) {
+      const term = terminals[idx];
       const pid = await pidOf(term);
       if (pid === null) {
         continue;
       }
       const key = keyFor(term, pid);
       liveKeys.set(term, key);
+      ownedKeys.add(key);
       seen.add(key);
       const cwd = cwdOf(term) ?? folder;
       const r = await resolveTerminal(pid, cwd);
-      // Read after resolveTerminal, which has just filled the process cache.
       const started = (await listProcesses()).find((p) => p.pid === pid)?.started;
-      live.push({ term, pid, key, cwd, r, started, rec: findRecord(ix, key, pid, Date.now(), started) });
+      snapshot.push({ term, pid, key, cwd, order: idx, r, started });
     }
+    const procs = await listProcesses();
+    const rollouts = listRollouts();
+
+    // Synchronous read-modify-write commit.
+    const ix = readIndex(folder);
+    const now = new Date().toISOString();
+    const nowMs = Date.now();
+    const live = snapshot.map((x) => ({
+      ...x,
+      rec: findRecord(ix, x.key, x.pid, nowMs, x.started),
+    }));
+
     // Codex terminals are seated all at once: the ones that name their
     // conversation first, then the ones still running the codex they were
     // recorded with, and only then the rest by folder (see settleCodexSessions).
@@ -410,11 +526,11 @@ async function scan(folder: string): Promise<void> {
           explicit: x.r.explicit ? x.r.session : null,
           sticky: x.rec?.session && x.rec.agentPid != null && x.rec.agentPid === x.r.agentPid ? x.rec.session : null,
         })),
-      listRollouts(),
+      rollouts,
     );
 
     for (const x of live) {
-      const { term, pid, key, cwd, r, started } = x;
+      const { term, pid, key, cwd, order, r, started } = x;
       if (r.app === 'codex') {
         r.session = seats.get(key) ?? null;
         r.title = codexThreadName(r.session);
@@ -435,6 +551,7 @@ async function scan(folder: string): Promise<void> {
           lastCommand: null,
           lastCommandAt: null,
           shellStarted: started ?? null,
+          order,
         };
         ix.terminals.push(rec);
       }
@@ -444,8 +561,10 @@ async function scan(folder: string): Promise<void> {
       rec.name = term.name;
       rec.cwd = cwd;
       rec.shellPid = pid;
+      rec.order = order;
       rec.lastSeen = now;
       rec.closedAt = null;
+      delete rec.closedByUser;
       // Never downgrade: an agent that has exited leaves a terminal reading as
       // a plain shell, but the conversation it ran is still what this terminal
       // is worth restoring.
@@ -454,6 +573,7 @@ async function scan(folder: string): Promise<void> {
       }
       if (r.session) {
         rec.session = r.session;
+        rec.resumeFailedAt = null; // it is running: whatever refused it before no longer does
       }
       if (r.title) {
         rec.title = r.title;
@@ -467,17 +587,30 @@ async function scan(folder: string): Promise<void> {
       }
     }
 
-    // Anything in the index that is not on screen has gone -- except a record
-    // another tool wrote for a terminal of its own, which only it closes.
-    for (const t of ix.terminals) {
-      if (!t.closedAt && !seen.has(t.key) && t.source !== 'hub') {
-        t.closedAt = now;
+    // Upgrade any raw pid keys in the remembered layout to stable `s:<session>`
+    // tokens once those terminals have learned their conversation ids.
+    if (ix.layout?.tabs.length) {
+      ix.layout.tabs = resolveLayoutTabs(ix.layout.tabs, ix.terminals);
+    }
+
+    // Close records no longer on screen -- except records another tool owns
+    // (`source: 'hub'`) or shells still alive in another open window.
+    closeDeadRecords(
+      ix,
+      seen,
+      (t) => procs.length > 0 && isShellAlive(procs, t.shellPid, t.shellStarted),
+      ownedKeys,
+      now,
+    );
+    for (const k of [...ownedKeys]) {
+      if (!seen.has(k)) {
+        ownedKeys.delete(k);
       }
     }
 
     pruneHistory(ix, cfg('historyDays', 14));
     writeIndex(ix);
-    showCount(ix, seen);
+    showCount(ix, seen, procs);
   } catch {
     /* recording is best effort; never surface an error for it */
   } finally {
@@ -525,11 +658,11 @@ async function onShellExecution(
  * The count of conversations this project could bring back, in the status
  * bar. Hidden when there are none, so it is never decoration.
  */
-function showCount(ix: WorkspaceIndex, openKeys: ReadonlySet<string>): void {
+function showCount(ix: WorkspaceIndex, openKeys: ReadonlySet<string>, procs: Proc[]): void {
   if (!status) {
     return;
   }
-  const n = restorable(ix, openKeys).filter(wouldTick).length;
+  const n = restorable(ix, openKeys, liveClaudeSessions(procs), shellAliveIn(procs)).filter(wouldTick).length;
   if (!n) {
     status.hide();
     return;
@@ -540,28 +673,49 @@ function showCount(ix: WorkspaceIndex, openKeys: ReadonlySet<string>): void {
 }
 
 function onClosed(folder: string, term: vscode.Terminal): void {
+  executingTerminals.delete(term);
   const key = liveKeys.get(term);
   if (!key) {
     return;
   }
+  ownedKeys.delete(key);
   const ix = readIndex(folder);
   const rec = ix.terminals.find((t) => t.key === key);
   if (rec && !rec.closedAt) {
     rec.closedAt = new Date().toISOString();
     writeIndex(ix);
     scheduleScan(folder, 1000); // the count in the status bar has just changed
+    // A window going down closes its terminals too, and that is not the user putting this one
+    // away. Only a close the window outlives is: wait, and let deactivate call it off.
+    userCloseTimers.set(
+      key,
+      setTimeout(() => {
+        userCloseTimers.delete(key);
+        const later = readIndex(folder);
+        const closed = later.terminals.find((t) => t.key === key);
+        if (closed?.closedAt) {
+          closed.closedByUser = true;
+          writeIndex(later);
+          scheduleScan(folder, 500);
+        }
+      }, 3000),
+    );
   }
 }
 
-function closeAllStale(folder: string): void {
+/**
+ * Close stale open records left behind by a previous window that exited or
+ * crashed, without touching shells that are still alive on this host (another
+ * open window, or a persistent remote terminal still reconnecting).
+ */
+async function reconcileStale(folder: string): Promise<void> {
+  const [openKeys, procs] = await Promise.all([openKeysNow(), listProcesses()]);
   const ix = readIndex(folder);
-  let touched = false;
-  for (const t of ix.terminals) {
-    if (!t.closedAt) {
-      t.closedAt = t.lastSeen;
-      touched = true;
-    }
-  }
+  const touched = closeDeadRecords(
+    ix,
+    openKeys,
+    (t) => procs.length > 0 && isShellAlive(procs, t.shellPid, t.shellStarted),
+  );
   if (touched) {
     writeIndex(ix);
   }
@@ -622,8 +776,29 @@ async function openKeysNow(): Promise<Set<string>> {
   return keys;
 }
 
+/**
+ * Whether a record's shell is provably still running: the same pid started at the same moment.
+ * Only where both sides state a start time -- a pid alone comes round again, and would hide a
+ * conversation behind a stranger.
+ */
+function shellAliveIn(procs: Proc[]): (t: TerminalRecord) => boolean {
+  return (t) => Boolean(t.shellStarted) && procs.some((p) => p.pid === t.shellPid && p.started === t.shellStarted);
+}
+
+/**
+ * What can be brought back right now: the closed records, minus every conversation that is in
+ * fact running -- in a terminal of this window, in one still reconnecting, in another window, or
+ * in a terminal outside VS Code altogether.
+ */
+async function offerable(folder: string, handed?: Handed): Promise<TerminalRecord[]> {
+  invalidateProcessCache();
+  const [openKeys, procs] = await Promise.all([openKeysNow(), listProcesses()]);
+  const busy = new Set([...busyOf(handed), ...liveClaudeSessions(procs)]);
+  return restorable(readIndex(folder), openKeys, busy, shellAliveIn(procs));
+}
+
 async function restoreTerminals(folder: string, handed?: Handed): Promise<void> {
-  const candidates = restorable(readIndex(folder), await openKeysNow(), busyOf(handed));
+  const candidates = await offerable(folder, handed);
 
   if (!candidates.length) {
     void vscode.window.showInformationMessage('Visual Impression: nothing recorded to bring back for this project yet.');
@@ -639,16 +814,19 @@ async function restoreTerminals(folder: string, handed?: Handed): Promise<void> 
     return {
       rec,
       label: `$(${iconFor(rec.app)}) ${text.title}`,
-      description: [rec.app, rec.origin, ago(rec.closedAt!)].filter(Boolean).join('  ·  '),
+      description: [rec.app, rec.origin, ago(rec.closedAt!), rec.closedByUser ? 'closed by hand' : '']
+        .filter(Boolean)
+        .join('  ·  '),
       detail: text.detail,
-      picked: text.picked,
+      // Ticked: what was open when the window last went away. Older conversations stay listed.
+      picked: text.picked && openAtLastClose(rec, previousEnd),
     };
   });
 
   const picked = await vscode.window.showQuickPick(items, {
     canPickMany: true,
     title: 'Restore terminals',
-    placeHolder: 'Pick the conversations to bring back (plain shells are listed unticked)',
+    placeHolder: 'Ticked: open when this window last closed. Older conversations and plain shells are listed unticked',
     matchOnDetail: true,
   });
   if (!picked?.length) {
@@ -659,10 +837,13 @@ async function restoreTerminals(folder: string, handed?: Handed): Promise<void> 
   const spare = (await spareTerminals(folder)).filter((t) => t !== handed?.term);
   // The arrangement read off the screen before this project last closed, if
   // there is one: it decides which conversations share a tab, and in what
-  // order. Without it they are grouped by the setting instead.
-  const tabs = readIndex(folder).layout?.tabs ?? [];
+  // order. Resolved to stable `s:<session>` tokens so a reused or restarted
+  // shell still matches its remembered tab. Without it they are grouped by
+  // the setting instead.
+  const ixNow = readIndex(folder);
+  const tabs = resolveLayoutTabs(ixNow.layout?.tabs ?? [], ixNow.terminals);
   const { order, plan } = planByLayout(
-    picked.map((c) => c.rec.key),
+    picked.map((c) => layoutToken(c.rec)),
     tabs,
     spare.length,
     cfg<TabSizes>('restoreTerminalsPerTab', 3),
@@ -676,52 +857,77 @@ async function restoreTerminals(folder: string, handed?: Handed): Promise<void> 
   // await anywhere in this loop would therefore undo the arrangement, in
   // silence. integration/layout.spec.js pins it.
   const opened: vscode.Terminal[] = [];
+  const orderedRecs: TerminalRecord[] = [];
   order.forEach((pick, i) => {
     const where = plan[i];
+    const rec = picked[pick].rec;
+    orderedRecs[i] = rec;
     opened[i] = openFor(
-      picked[pick].rec,
+      folder,
+      rec,
       where.kind === 'reuse' ? spare.shift() : undefined,
       where.kind === 'split' ? opened[where.parent] : undefined,
     );
   });
-  void recordBuiltLayout(folder, opened, plan);
+  void recordBuiltLayout(folder, opened, orderedRecs, plan);
   scheduleScan(folder, 4000);
 }
 
 /**
  * The arrangement just built is known without looking at the screen, so it
  * is written down as the reading -- the one way a project keeps its layout
- * across the next reopen without anyone walking the panes.
+ * across the next reopen without anyone walking the panes. Conversations are
+ * stored by `s:<session>` so the layout survives pid changes across reopens.
  */
-async function recordBuiltLayout(folder: string, opened: vscode.Terminal[], plan: Placement[]): Promise<void> {
-  const keys: (string | undefined)[] = [];
+async function recordBuiltLayout(
+  folder: string,
+  opened: vscode.Terminal[],
+  recs: TerminalRecord[],
+  plan: Placement[],
+): Promise<void> {
+  const tokens: (string | undefined)[] = [];
   for (let i = 0; i < opened.length; i++) {
+    if (recs[i].session) {
+      tokens[i] = layoutToken(recs[i]);
+      continue;
+    }
     const pid = await pidOf(opened[i]);
-    keys[i] = pid === null ? undefined : (liveKeys.get(opened[i]) ?? keyFor(opened[i], pid));
+    tokens[i] = pid === null ? undefined : (liveKeys.get(opened[i]) ?? keyFor(opened[i], pid));
   }
-  const built = layoutOfPlan(keys, plan);
+  const built = layoutOfPlan(tokens, plan);
   if (!built.length) {
     return;
   }
   const ix = readIndex(folder);
-  const known = new Set(ix.terminals.map((t) => t.key));
-  ix.layout = { tabs: mergeLayout(built, ix.layout?.tabs ?? [], known), at: new Date().toISOString() };
+  const oldTabs = resolveLayoutTabs(ix.layout?.tabs ?? [], ix.terminals);
+  const known = knownLayoutTokens(ix.terminals);
+  for (const t of tokens) {
+    if (t) {
+      known.add(t);
+    }
+  }
+  ix.layout = { tabs: mergeLayout(built, oldTabs, known), at: new Date().toISOString() };
   writeIndex(ix);
 }
 
 /**
- * Terminals VS Code revived by itself: plain shells in this project with no
- * agent in them. These are the ones sitting in the original split layout, so
- * resuming into one keeps the arrangement instead of adding another tab
- * beside it.
+ * Idle terminals VS Code revived by itself: plain shells in this project with
+ * neither an agent nor any foreground user command running inside them. These
+ * are the ones sitting in the original split layout, so resuming into them
+ * keeps the arrangement instead of adding another tab beside it.
  */
 async function spareTerminals(folder: string): Promise<vscode.Terminal[]> {
   if (!cfg('reuseRevivedTerminals', true)) {
     return [];
   }
+  invalidateProcessCache();
+  const procs = await listProcesses();
+  if (!procs.length) {
+    return []; // nothing can be called idle without a process table; open new terminals instead
+  }
   const out: vscode.Terminal[] = [];
   for (const t of vscode.window.terminals) {
-    if (t.exitStatus) {
+    if (t.exitStatus || executingTerminals.has(t)) {
       continue;
     }
     const pid = await pidOf(t);
@@ -729,7 +935,7 @@ async function spareTerminals(folder: string): Promise<vscode.Terminal[]> {
       continue;
     }
     const r = await resolveTerminal(pid, cwdOf(t) ?? folder);
-    if (r.app === 'shell') {
+    if (r.app === 'shell' && isShellIdle(procs, pid)) {
       out.push(t);
     }
   }
@@ -743,6 +949,7 @@ async function spareTerminals(folder: string): Promise<vscode.Terminal[]> {
  */
 /** Must stay synchronous: see the note in restoreTerminals about splits. */
 function openFor(
+  folder: string,
   rec: TerminalRecord,
   reuse?: vscode.Terminal,
   splitOf?: vscode.Terminal,
@@ -758,7 +965,22 @@ function openFor(
   if (rec.app !== 'shell') {
     const app = rec.app;
     const shell = shellKindOf(vscode.env.shell);
-    typeAgentLine(term, (inlineReset) => resumeCommand(app, rec.session ?? undefined, shell, inlineReset), shell);
+    const session = rec.session;
+    typeAgentLine(
+      term,
+      (inlineReset) => resumeCommand(app, session ?? undefined, shell, inlineReset),
+      shell,
+      // The agent says it has no such conversation: remember that, or the same dead row comes
+      // back ticked at every reopen and fails the same way.
+      session
+        ? () => {
+            const ix = readIndex(folder);
+            if (markResumeFailed(ix, session, new Date().toISOString())) {
+              writeIndex(ix);
+            }
+          }
+        : undefined,
+    );
     return term;
   }
   // A plain shell: put the command back on the prompt WITHOUT running it.
@@ -771,7 +993,12 @@ function openFor(
 
 /** Whether the picker would pre-tick this record: the counts must match what Enter restores. */
 function wouldTick(rec: TerminalRecord): boolean {
-  return rec.app !== 'shell' && (!cfg('showPreviews', true) || conversationExists(rec.app, rec.session, rec.cwd));
+  return (
+    rec.app !== 'shell' &&
+    !rec.resumeFailedAt &&
+    openAtLastClose(rec, previousEnd) &&
+    (!cfg('showPreviews', true) || conversationExists(rec.app, rec.session, rec.cwd))
+  );
 }
 
 function iconFor(app: App): string {
@@ -779,7 +1006,7 @@ function iconFor(app: App): string {
 }
 
 async function offerRestoreOnStartup(folder: string, handed?: Handed): Promise<void> {
-  const offered = restorable(readIndex(folder), await openKeysNow(), busyOf(handed));
+  const offered = await offerable(folder, handed);
   const n = offered.filter(wouldTick).length;
   const shells = offered.length - n;
   const offer = startupOffer(cfg('promptOnStartup', true), n, !!handed);
@@ -791,7 +1018,7 @@ async function offerRestoreOnStartup(folder: string, handed?: Handed): Promise<v
     return;
   }
   const pick = await vscode.window.showInformationMessage(
-    `Visual Impression: ${n} agent terminal${n === 1 ? '' : 's'} recorded in this project` +
+    `Visual Impression: ${n} agent terminal${n === 1 ? '' : 's'} open when this window last closed` +
       (shells ? ` (and ${shells} more listed unticked).` : '.'),
     'Restore…',
     'Not now',
@@ -900,15 +1127,68 @@ async function rememberLayout(folder: string, quiet: boolean): Promise<void> {
     }
     return undefined;
   };
+  const remote = Boolean(vscode.env.remoteName);
+  const activateTimeoutMs = remote ? 1000 : 300;
+  const nextGraceMs = remote ? 350 : 120;
+  const focusBeatMs = remote ? 150 : 40;
+  let missedActivate = false;
+
+  const activateTarget = async (target: vscode.Terminal): Promise<boolean> => {
+    if (vscode.window.activeTerminal === target) {
+      // Still show(false) to ensure the terminal panel holds focus before
+      // `focusNextPane` runs; no activeTerminal change event will fire.
+      target.show(false);
+      await delay(focusBeatMs);
+      return vscode.window.activeTerminal === target;
+    }
+    const arrived = waitForActive((t) => t === target, activateTimeoutMs);
+    target.show(false);
+    await arrived;
+    return vscode.window.activeTerminal === target;
+  };
+
   const probe: PaneProbe = {
     ids,
     activate: async (id) => {
-      byKey.get(id)?.show(false);
-      await settled();
+      const target = byKey.get(id);
+      if (!target) {
+        return;
+      }
+      if (!(await activateTarget(target))) {
+        // Retry once in case a remote RPC lag spike delayed the first focus.
+        if (!(await activateTarget(target))) {
+          missedActivate = true;
+        }
+      }
     },
     next: async () => {
-      await vscode.commands.executeCommand('workbench.action.terminal.focusNextPane');
-      await settled();
+      const beforeTerm = vscode.window.activeTerminal;
+      let changed = false;
+      let finish: (() => void) | undefined;
+      // Subscribe BEFORE invoking the command so an event that arrives while
+      // the command promise is still in flight (common over Remote SSH /
+      // Tunnel) is never missed, and stale events from earlier steps cannot
+      // resolve this wait.
+      const sub = vscode.window.onDidChangeActiveTerminal((t) => {
+        if (t !== beforeTerm) {
+          changed = true;
+          finish?.();
+        }
+      });
+      try {
+        await vscode.commands.executeCommand('workbench.action.terminal.focusNextPane');
+        if (!changed && vscode.window.activeTerminal === beforeTerm) {
+          await new Promise<void>((resolve) => {
+            const timeout = setTimeout(resolve, nextGraceMs);
+            finish = () => {
+              clearTimeout(timeout);
+              resolve();
+            };
+          });
+        }
+      } finally {
+        sub.dispose();
+      }
     },
     active: () => keyOf(vscode.window.activeTerminal),
     // Only the automatic pass gives way: the command was asked for.
@@ -921,39 +1201,64 @@ async function rememberLayout(folder: string, quiet: boolean): Promise<void> {
   } finally {
     before?.show(false); // the terminal that was active, which is all the API can say
   }
-  if (!tabs) {
-    return; // interrupted: the window is in use, and half a reading is none
+  if (!tabs || (quiet && missedActivate)) {
+    return; // interrupted or focus stalled: do not overwrite a good reading with a degraded one
   }
 
   const ix = readIndex(folder);
-  ix.layout = { tabs, at: new Date().toISOString() };
+  const resolved = resolveLayoutTabs(tabs, ix.terminals);
+  // The walk only sees what is on screen. A conversation closed earlier and
+  // not brought back yet keeps the tab it was last read in, or restoring it
+  // later would have nothing to go on.
+  const known = knownLayoutTokens(ix.terminals);
+  for (const t of resolved.flat()) {
+    known.add(t);
+  }
+  const oldTabs = resolveLayoutTabs(ix.layout?.tabs ?? [], ix.terminals);
+  ix.layout = { tabs: mergeLayout(resolved, oldTabs, known), at: new Date().toISOString() };
   writeIndex(ix);
   probedKeys = ids;
   probedAt = Date.now();
 
   if (!quiet) {
-    const shape = tabs.map((t) => t.length).join(' + ');
-    void vscode.window.showInformationMessage(
-      `Visual Impression: remembered ${tabs.length} tab${tabs.length === 1 ? '' : 's'} (${shape} pane${ids.length === 1 ? '' : 's'}).`,
-    );
+    const shape = resolved.map((t) => t.length).join(' + ');
+    const said = `Visual Impression: remembered ${resolved.length} tab${resolved.length === 1 ? '' : 's'} (${shape} pane${ids.length === 1 ? '' : 's'}).`;
+    if (missedActivate) {
+      void vscode.window.showWarningMessage(
+        `${said} Focus did not reach every terminal, so some panes may be filed as tabs of their own -- run it again if the shape is wrong.`,
+      );
+    } else {
+      void vscode.window.showInformationMessage(said);
+    }
   }
 }
 
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
- * Focus moves through an event, not through the command's promise, so each
- * step waits for the active terminal to actually change.
+ * Wait until `onDidChangeActiveTerminal` reports a terminal matching `match`,
+ * or `ms` elapses. Always subscribed before triggering the focus move.
  */
-function settled(ms = 120): Promise<void> {
+function waitForActive(match: (t: vscode.Terminal | undefined) => boolean, ms: number): Promise<boolean> {
   return new Promise((resolve) => {
-    const done = vscode.window.onDidChangeActiveTerminal(() => {
-      done.dispose();
+    let settled = false;
+    const finish = (ok: boolean): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      sub.dispose();
       clearTimeout(timeout);
-      resolve();
+      resolve(ok);
+    };
+    const sub = vscode.window.onDidChangeActiveTerminal((t) => {
+      if (match(t)) {
+        finish(true);
+      }
     });
-    const timeout = setTimeout(() => {
-      done.dispose();
-      resolve();
-    }, ms);
+    const timeout = setTimeout(() => finish(match(vscode.window.activeTerminal)), ms);
   });
 }
 

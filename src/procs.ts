@@ -188,10 +188,33 @@ export function invalidateProcessCache(): void {
   cache = null;
 }
 
-/** Every descendant of `root`, nearest first. */
+/**
+ * Whether `child` provably started before `parent`. Windows never clears a parent pid: a process
+ * whose parent has died keeps pointing at that number, and when the number is handed to a new
+ * shell the orphan reads as that shell's child -- another terminal's agent, in this one. A child
+ * cannot be older than its parent, so the two start times settle it wherever both are stated in
+ * the same clock (Windows FILETIME; Linux ticks since the same boot).
+ */
+export function startedBefore(child: Proc, parent: Proc | undefined): boolean {
+  const a = child.started;
+  const b = parent?.started;
+  if (!a || !b) {
+    return false;
+  }
+  if (/^\d+$/.test(a) && /^\d+$/.test(b)) {
+    return Number(a) < Number(b);
+  }
+  const [bootA, ticksA] = a.split('+');
+  const [bootB, ticksB] = b.split('+');
+  return Boolean(ticksA && ticksB) && bootA === bootB && Number(ticksA) < Number(ticksB);
+}
+
+/** Every descendant of `root`, nearest first; never a process older than the parent it names. */
 export function descendants(procs: Proc[], root: number): Proc[] {
+  const byPid = new Map<number, Proc>();
   const byParent = new Map<number, Proc[]>();
   for (const p of procs) {
+    byPid.set(p.pid, p);
     const list = byParent.get(p.ppid);
     if (list) {
       list.push(p);
@@ -207,7 +230,7 @@ export function descendants(procs: Proc[], root: number): Proc[] {
   for (let depth = 0; depth < 12 && frontier.length; depth++) {
     const next: Proc[] = [];
     for (const p of frontier) {
-      if (seen.has(p.pid)) {
+      if (seen.has(p.pid) || startedBefore(p, byPid.get(p.ppid))) {
         continue;
       }
       seen.add(p.pid);
@@ -217,6 +240,49 @@ export function descendants(procs: Proc[], root: number): Proc[] {
     frontier = next;
   }
   return out;
+}
+
+/** Benign helper processes an idle shell may keep running as a child. */
+function isIdleHelper(p: Proc): boolean {
+  const name = p.name.toLowerCase();
+  return (
+    name === 'conhost.exe' ||
+    name === 'openconsole.exe' ||
+    name === 'gitstatusd' ||
+    name.startsWith('gitstatusd-')
+  );
+}
+
+/**
+ * Whether a terminal's shell has no user program running under it right now.
+ * Used before reusing an existing terminal during restore so a shell running a
+ * training job, editor or monitor is never hijacked.
+ */
+export function isShellIdle(procs: Proc[], shellPid: number): boolean {
+  return descendants(procs, shellPid).every(isIdleHelper);
+}
+
+const KNOWN_SHELL = /^(bash|zsh|sh|dash|fish|ksh|tcsh|csh|nu|pwsh|powershell|cmd|wsl|login)(\.exe)?$/i;
+
+/**
+ * Whether a recorded shell process is still alive on this machine. When both
+ * sides state a start timestamp (Linux /proc and Windows Win32_Process), the
+ * pair (pid, started) is exact for any shell; where start time is unavailable
+ * (macOS `ps` or legacy records), the process name must still look like a
+ * shell so a recycled pid running an unrelated app is not mistaken for it.
+ */
+export function isShellAlive(procs: Proc[], shellPid: number | null, shellStarted?: string | null): boolean {
+  if (shellPid == null || !procs.length) {
+    return false;
+  }
+  const proc = procs.find((p) => p.pid === shellPid);
+  if (!proc) {
+    return false;
+  }
+  if (shellStarted && proc.started) {
+    return shellStarted === proc.started;
+  }
+  return KNOWN_SHELL.test(proc.name.replace(/^-/, ''));
 }
 
 function run(file: string, args: string[]): Promise<string> {

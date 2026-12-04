@@ -6,6 +6,8 @@ follows [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-04
+
 ### Added
 
 - A window opened by the `/handoff` link (the assistant hub's 開工) shows the
@@ -31,6 +33,80 @@ follows [semantic versioning](https://semver.org/spec/v2.0.0.html).
   like any other.
 
 ### Fixed
+- The picker ticked every conversation closed in the last 14 days, so each reopen meant hunting
+  through finished work for the rows that mattered. Only the terminals that were open when the
+  window last closed (or lost its connection) are ticked now; older conversations, and terminals
+  closed by hand while the window stayed open, are still listed but left unticked. The status-bar
+  count and the startup prompt count the same set.
+
+- A conversation that is still running is no longer offered back, wherever it
+  runs. A remote window that is closed or loses its connection leaves its
+  terminals alive on the host, marked closed in the index; they come back one
+  by one, some after the restore offer was already made, and Enter then
+  started a second agent beside each. A closed record whose shell is still in
+  the process table (same pid, same start) is now left out, and so is any
+  conversation a live Claude process has published in `~/.claude/sessions`.
+
+- A conversation the agent refuses to resume (`No conversation found with
+  session ID`) is remembered as such and listed unticked from then on. Before,
+  nothing recorded the failure, so the same row came back ticked at every
+  reopen and failed the same way.
+
+- Agent terminals whose conversation was never learned are one row per agent
+  and folder. Each reopen that failed to learn the id left another record, and
+  every one of them was ticked and opened the agent's own picker.
+
+- A scan that cannot read the process table does nothing. It used to carry on
+  with an empty one: every agent terminal went down as a plain shell (and was
+  never offered back), every other window's record as dead, and a restore could
+  take a busy terminal for an idle one.
+
+- A command starting or ending in a terminal schedules a scan, so an agent
+  started shortly before the window closes is recorded as one instead of
+  waiting for the next poll.
+
+- A terminal is no longer credited with another one's conversation on
+  Windows. Two things let that happen after a window or a tunnel was closed
+  hard: an orphaned process keeps naming its dead parent's pid, so once that
+  pid went to a new shell the orphan read as the shell's child; and a killed
+  Claude leaves its `~/.claude/sessions/<pid>.json` behind, which was believed
+  for whichever process held the pid next. A process older than the parent it
+  names is now not that parent's child, and a session record older than the
+  process holding its pid is ignored.
+
+- A VS Code server started from inside a Claude Code session (a tunnel
+  launched by an agent) hands that session's marker to every terminal, and a
+  Claude started there saves no transcript and publishes no session record --
+  nothing it does can be resumed. The extension now blanks the marker for new
+  terminals and says so once.
+
+- A restored agent that fails before it ever draws its screen (`No
+  conversation found with session ID`, a missing binary) no longer has a line
+  of escape codes typed after it (`$e=[char]27; [Console]::Write("$e[?1049l…")`).
+  The terminal reset used to follow any exit that was not a clean 0; now the
+  agent's output is read as it runs, and the reset is typed only when a mouse,
+  focus, alternate-screen or keyboard mode -- or a hidden cursor -- was
+  actually left on. The exit code decides only when no output could be read.
+
+- Remembered terminal layouts no longer break or scramble across Remote SSH,
+  VS Code Tunnels, and reopens. Layout tabs are now keyed by stable
+  conversation tokens (`s:<session>`) rather than ephemeral shell pids (with
+  automatic resolution of older pid-keyed indexes); a stray empty shell no
+  longer shatters a remembered multi-pane tab during restore; `spareTerminals`
+  checks both shell integration and child processes so busy shells running
+  user commands are never reused; layout probing subscribes before invoking
+  focus commands and adapts timeouts for remote round-trips; startup waits for
+  reconnecting remote terminals to settle and checks whether recorded shell
+  pids are still alive on the host (leaving another open window's terminals
+  and `source: "hub"` records alone); and `scan()` performs its index
+  read-modify-write synchronously after async inspection so concurrent layout
+  saves are never clobbered.
+
+- Reading the arrangement no longer forgets the tabs of conversations that
+  are closed but can still be restored: a walk sees only what is on screen,
+  so what it reads is laid over the earlier reading instead of replacing it.
+  And when the command's walk could not move focus to every terminal, it says
+  so rather than reporting the degraded shape as remembered.
 
 - A window opened by the `/handoff` link no longer offers back, ticked, the
   conversation that link is resuming, which Enter would have started a second

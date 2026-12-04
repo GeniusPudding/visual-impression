@@ -13,7 +13,7 @@ const os = require('os');
 const path = require('path');
 
 const OUT = path.join(__dirname, '..', 'out');
-const { descendants, parsePs, readProcTable } = require(path.join(OUT, 'procs.js'));
+const { descendants, isShellAlive, isShellIdle, parsePs, readProcTable } = require(path.join(OUT, 'procs.js'));
 const { pickCodexRollout, listRollouts, invalidateRolloutCache, normalisePath } = require(path.join(OUT, 'resolve.js'));
 const { findCodexLog, getPreview, oneLine } = require(path.join(OUT, 'preview.js'));
 const store = require(path.join(OUT, 'store.js'));
@@ -824,6 +824,25 @@ test('after the agent, the typed line switches off every terminal mode a crashed
   assert.strictEqual(handoff.needsReset(1), true);
   assert.strictEqual(handoff.needsReset(130), true, 'killed');
   assert.strictEqual(handoff.needsReset(undefined), true, 'unknown: better a harmless reset than a dead terminal');
+
+  // What the agent's output left on outranks the exit code.
+  const E = '\x1b';
+  const watch = (...chunks) => {
+    const w = new handoff.ModeWatch();
+    chunks.forEach((c) => w.feed(c));
+    return w.left;
+  };
+  assert.strictEqual(watch(), undefined, 'nothing seen, nothing known');
+  assert.strictEqual(watch('No conversation found with session ID: abc\r\n'), false, 'an error and out: no modes');
+  assert.strictEqual(handoff.needsReset(1, false), false, 'a failed start that touched nothing gets no reset typed after it');
+  assert.strictEqual(watch(`${E}[?1004h${E}[>1u${E}[?25l`, 'ui', `${E}[?25h${E}[<u${E}[?1004l`), false, 'a clean exit undid it all');
+  assert.strictEqual(watch(`${E}[?1000;1006h`, 'ui'), true, 'killed with the mouse on');
+  assert.strictEqual(handoff.needsReset(0, true), true, 'modes left on call for the reset whatever the exit code');
+  assert.strictEqual(watch(`${E}[?1049h${E}[?10`, `49l`), false, 'a sequence cut across two chunks');
+  assert.strictEqual(watch(`${E}[?1049h${E}`, `[?1049l`), false);
+  assert.strictEqual(watch(`${E}[>1u`), true, 'kitty keyboard protocol pushed, never popped');
+  assert.strictEqual(watch(`${E}[?25l`), true, 'cursor left hidden');
+  assert.strictEqual(watch(`${E}[?2004h${E}[?9001h`), false, "bracketed paste and win32-input-mode are the shell's own");
 });
 
 test('the PowerShell and cmd tails really emit the sequences when run', { skip: process.platform !== 'win32' }, () => {
@@ -1384,4 +1403,279 @@ test('agy: a conversation with only a slash command still shows it', () => {
 test('agy: the focus link takes an agy: key the way it takes a codex: one', () => {
   assert.deepStrictEqual(parseFocus('session=agy%3A' + AGY_A), { session: AGY_A });
   assert.strictEqual(parseFocus('session=other%3A' + AGY_A), null);
+});
+
+// ------------------------------------------ remote & layout reliability ----
+
+test('REGRESSION -- layoutToken & resolveLayoutTabs: remembered tabs survive shell pid changes across reopens', () => {
+  const terminals = [
+    rec({ key: '100', session: 'sa', closedAt: '2026-11-20T08:00:00.000Z' }),
+    rec({ key: '101', session: 'sb', closedAt: '2026-11-20T08:00:00.000Z' }),
+    rec({ key: '102', session: null, app: 'shell', lastCommand: 'npm run dev', closedAt: '2026-11-20T08:00:00.000Z' }),
+    // Reopened later under fresh pids (e.g. reused terminals or after remote restart):
+    rec({ key: '200', session: 'sa', closedAt: '2026-11-21T08:00:00.000Z' }),
+    rec({ key: '201', session: 'sb', closedAt: '2026-11-21T08:00:00.000Z' }),
+  ];
+  // Legacy pid-keyed layout upgrades cleanly to stable `s:<session>` tokens.
+  const tabs = store.resolveLayoutTabs([['100', '101'], ['102']], terminals);
+  assert.deepStrictEqual(tabs, [['s:sa', 's:sb'], ['102']]);
+
+  // Duplicate references to the same session across old and fresh tabs keep the first (newest) seat.
+  assert.deepStrictEqual(
+    store.resolveLayoutTabs([['s:sa', 's:sb'], ['100', '102']], terminals),
+    [['s:sa', 's:sb'], ['102']],
+  );
+
+  // Restoring the newer records (keys 200, 201) matches the original tab by session token.
+  const picked = [terminals[4], terminals[3]]; // reversed picker order
+  const { order, plan } = store.planByLayout(picked.map((r) => store.layoutToken(r)), tabs, 0);
+  assert.deepStrictEqual(order, [1, 0], 'remembered order wins over picker order');
+  assert.deepStrictEqual(plan, [TAB, splitOf(0)], 'both conversations still share one tab');
+  assert.ok(store.knownLayoutTokens(terminals).has('s:sa'));
+  assert.ok(store.knownLayoutTokens(terminals).has('102'));
+});
+
+test('REGRESSION -- planByLayout: a stray spare shell never shatters a remembered multi-pane tab', () => {
+  // Tunnel / Remote SSH often opens with 1 default empty shell (`spares = 1`).
+  // A remembered 3-pane tab must be built intact rather than split into 1 reuse + 2 new.
+  const r1 = store.planByLayout(['s:a', 's:b', 's:c'], [['s:a', 's:b', 's:c']], 1);
+  assert.deepStrictEqual(r1.order, [0, 1, 2]);
+  assert.deepStrictEqual(r1.plan, [TAB, splitOf(0), splitOf(1)]);
+
+  // Two remembered 2-pane tabs with 1 spare shell: neither tab is torn apart.
+  const r2 = store.planByLayout(['s:a', 's:b', 's:c', 's:d'], [['s:a', 's:b'], ['s:c', 's:d']], 1);
+  assert.deepStrictEqual(r2.plan, [TAB, splitOf(0), TAB, splitOf(2)]);
+
+  // A remembered single-pane tab CAN cleanly reuse the spare without breaking the multi-pane tab.
+  const r3 = store.planByLayout(['s:a', 's:b', 's:c'], [['s:a', 's:b'], ['s:c']], 1);
+  assert.deepStrictEqual(r3.order, [0, 1, 2]);
+  assert.deepStrictEqual(r3.plan, [TAB, splitOf(0), REUSE]);
+
+  // When enough revived shells cover EVERY chosen conversation, reuse all of them in layout order.
+  const r4 = store.planByLayout(['s:c', 's:a', 's:d', 's:b'], [['s:a', 's:b'], ['s:c', 's:d']], 4);
+  assert.deepStrictEqual(r4.order, [1, 3, 0, 2]);
+  assert.deepStrictEqual(r4.plan, [REUSE, REUSE, REUSE, REUSE]);
+});
+
+test('restorable: within a close batch, recorded window order outranks historical array position', () => {
+  const ix = ixOf(
+    rec({ key: 'old-first', session: 's1', order: 2, closedAt: '2026-11-20T10:00:00.100Z' }),
+    rec({ key: 'old-second', session: 's2', order: 0, closedAt: '2026-11-20T10:00:00.200Z' }),
+    rec({ key: 'old-third', session: 's3', order: 1, closedAt: '2026-11-20T10:00:00.150Z' }),
+  );
+  assert.deepStrictEqual(store.restorable(ix).map((t) => t.key), ['old-second', 'old-third', 'old-first']);
+});
+
+test('isShellIdle: ignores benign console/prompt helpers, flags any user command', () => {
+  const idlePosix = [
+    { pid: 100, ppid: 1, name: '-zsh', commandLine: '-zsh' },
+    { pid: 101, ppid: 100, name: 'gitstatusd-linux-x86_64', commandLine: 'gitstatusd-linux-x86_64' },
+  ];
+  assert.strictEqual(isShellIdle(idlePosix, 100), true);
+
+  const idleWin = [
+    { pid: 200, ppid: 1, name: 'powershell.exe', commandLine: 'powershell.exe' },
+    { pid: 201, ppid: 200, name: 'conhost.exe', commandLine: 'conhost.exe' },
+    { pid: 202, ppid: 200, name: 'OpenConsole.exe', commandLine: 'OpenConsole.exe' },
+  ];
+  assert.strictEqual(isShellIdle(idleWin, 200), true);
+
+  const busy = [
+    { pid: 300, ppid: 1, name: 'bash', commandLine: '/bin/bash' },
+    { pid: 301, ppid: 300, name: 'python3', commandLine: 'python3 train.py' },
+  ];
+  assert.strictEqual(isShellIdle(busy, 300), false);
+});
+
+test('isShellAlive: matches pid + start time when known, and shell name otherwise', () => {
+  const procs = [
+    { pid: 100, ppid: 1, name: 'bash', commandLine: '/bin/bash', started: '1000+50' },
+    { pid: 200, ppid: 1, name: 'xonsh', commandLine: 'xonsh', started: '1000+60' },
+    { pid: 300, ppid: 1, name: '-zsh', commandLine: '-zsh' },
+    { pid: 400, ppid: 1, name: 'Spotlight', commandLine: '/System/Library/CoreServices/Spotlight' },
+  ];
+  assert.strictEqual(isShellAlive(procs, 100, '1000+50'), true);
+  assert.strictEqual(isShellAlive(procs, 100, '999+50'), false, 'different boot/start means recycled pid');
+  assert.strictEqual(isShellAlive(procs, 200, '1000+60'), true, 'exact start time works for any custom shell');
+  assert.strictEqual(isShellAlive(procs, 300, null), true, 'macOS login shell with no start time');
+  assert.strictEqual(isShellAlive(procs, 400, null), false, 'unrelated app on a recycled pid');
+  assert.strictEqual(isShellAlive(procs, 999, null), false);
+  assert.strictEqual(isShellAlive([], 100, '1000+50'), false);
+});
+
+test('closeDeadRecords: preserves live shells in other windows, hub records, and open terminals', () => {
+  const ix = ixOf(
+    rec({ key: '10', shellPid: 10, lastSeen: '2026-11-20T08:00:00.000Z' }), // open in this window
+    rec({ key: '20', shellPid: 20, lastSeen: '2026-11-20T08:00:00.000Z' }), // alive in another window
+    rec({ key: '30', shellPid: 30, lastSeen: '2026-11-20T08:00:00.000Z' }), // dead from previous run
+    rec({ key: '40', shellPid: 40, lastSeen: '2026-11-20T08:00:00.000Z' }), // owned by this window, now gone
+    rec({ key: 'hub:s9', shellPid: null, source: 'hub', lastSeen: '2026-11-20T08:00:00.000Z' }),
+  );
+  const touched = store.closeDeadRecords(
+    ix,
+    new Set(['10']),
+    (t) => t.shellPid === 20 || t.shellPid === 40,
+    new Set(['10', '40']),
+    '2026-11-20T09:00:00.000Z',
+  );
+  assert.strictEqual(touched, true);
+  assert.strictEqual(ix.terminals[0].closedAt, null, 'open in this window');
+  assert.strictEqual(ix.terminals[1].closedAt, null, 'still alive in another window');
+  assert.strictEqual(ix.terminals[2].closedAt, '2026-11-20T08:00:00.000Z', 'dead record stamped with lastSeen');
+  assert.strictEqual(ix.terminals[3].closedAt, '2026-11-20T09:00:00.000Z', 'owned terminal that disappeared closes now');
+  assert.strictEqual(ix.terminals[4].closedAt, null, 'hub records are never closed by VS Code');
+});
+
+test('waitQuiet: waits out reconnecting terminals until quiet, capped at maxMs', async () => {
+  const scheduled = [];
+  const timers = {
+    set(fn, ms) {
+      const h = { fn, ms, cleared: false };
+      scheduled.push(h);
+      return h;
+    },
+    clear(h) {
+      if (h) {
+        h.cleared = true;
+      }
+    },
+  };
+  let fire;
+  const sub = { disposed: false, dispose() { this.disposed = true; } };
+  const p = ready.waitQuiet((cb) => { fire = cb; return sub; }, 1500, 600, 5000, timers);
+  assert.strictEqual(scheduled.length, 2, 'cap timer + initial idle timer');
+  assert.strictEqual(scheduled[0].ms, 5000);
+  assert.strictEqual(scheduled[1].ms, 1500);
+
+  // Activity arrives before initialMs: resets idle timer to quietMs (600).
+  fire();
+  assert.strictEqual(scheduled[1].cleared, true);
+  assert.strictEqual(scheduled[2].ms, 600);
+
+  // Quiet period expires: resolves cleanly and disposes listener + cap timer.
+  scheduled[2].fn();
+  await p;
+  assert.strictEqual(sub.disposed, true);
+  assert.strictEqual(scheduled[0].cleared, true);
+});
+
+test('REGRESSION -- a process older than the parent it names is not that parent\'s child (Windows pid reuse)', () => {
+  const procs = require('../out/procs');
+  const table = [
+    { pid: 500, ppid: 1, name: 'powershell.exe', commandLine: 'powershell.exe', started: '134000000200000000' },
+    { pid: 600, ppid: 500, name: 'claude.exe', commandLine: 'claude --resume x', started: '134000000300000000' },
+    // an orphan of the shell that had pid 500 before this one
+    { pid: 700, ppid: 500, name: 'claude.exe', commandLine: 'claude', started: '134000000100000000' },
+    { pid: 800, ppid: 500, name: 'node.exe', commandLine: 'node', started: undefined },
+  ];
+  assert.deepStrictEqual(procs.descendants(table, 500).map((p) => p.pid), [600, 800]);
+  assert.strictEqual(procs.startedBefore({ started: '5+100' }, { started: '5+200' }), true);
+  assert.strictEqual(procs.startedBefore({ started: '5+100' }, { started: '6+200' }), false, 'another boot: not comparable');
+  assert.strictEqual(procs.startedBefore({ started: undefined }, { started: '5+200' }), false);
+});
+
+test('REGRESSION -- a session record older than the process holding its pid is a dead Claude\'s', () => {
+  const resolve = require('../out/resolve');
+  const filetime = (ms) => String((ms + 11644473600000) * 10000);
+  const born = Date.UTC(2026, 10, 26, 12, 0, 0);
+  assert.strictEqual(resolve.recordPredates(born + 800, filetime(born)), false, 'written just after its own start');
+  assert.strictEqual(resolve.recordPredates(born - 3600_000, filetime(born)), true, 'an hour older than the process');
+  assert.strictEqual(resolve.recordPredates(born - 3600_000, undefined), false, 'no start time: taken at its word');
+  assert.strictEqual(resolve.recordPredates(born - 3600_000, '1795000000+1234'), false, 'not a wall clock');
+  assert.strictEqual(resolve.recordPredates(undefined, filetime(born)), false);
+});
+
+test('inheritedSessionEnv: only a server born inside a Claude Code session has anything to scrub', () => {
+  assert.deepStrictEqual(handoff.inheritedSessionEnv({ CLAUDE_CONFIG_DIR: 'x', CLAUDE_CODE_ENTRYPOINT: 'cli' }), []);
+  assert.deepStrictEqual(
+    handoff.inheritedSessionEnv({ CLAUDE_CODE_CHILD_SESSION: '1', CLAUDECODE: '1', CLAUDE_CONFIG_DIR: 'x', CLAUDE_CODE_USE_BEDROCK: '1' }).sort(),
+    ['CLAUDECODE', 'CLAUDE_CODE_CHILD_SESSION'],
+  );
+});
+
+test('REGRESSION -- restorable: a closed record whose shell is still running is not offered', () => {
+  const at = '2026-12-01T10:00:00.000Z';
+  const ix = {
+    terminals: [
+      { key: '10', app: 'claude', session: 'aaaa', cwd: 'C:\\p', closedAt: at, shellPid: 10, shellStarted: '1' },
+      { key: '11', app: 'claude', session: 'bbbb', cwd: 'C:\\p', closedAt: at, shellPid: 11, shellStarted: '2' },
+    ],
+  };
+  const alive = (t) => t.shellPid === 10;
+  assert.deepStrictEqual(store.restorable(ix, new Set(), new Set(), alive).map((t) => t.session), ['bbbb']);
+  // ...nor one that is running somewhere else on the machine
+  assert.deepStrictEqual(store.restorable(ix, new Set(), new Set(['bbbb'])).map((t) => t.session), ['aaaa']);
+});
+
+test('REGRESSION -- restorable: agents whose conversation was never learned are one row per agent and folder', () => {
+  const rec = (key, app, cwd, closedAt) => ({ key, app, session: null, cwd, closedAt });
+  const ix = {
+    terminals: [
+      rec('1', 'claude', 'C:\\p', '2026-12-01T10:00:00.000Z'),
+      rec('2', 'claude', 'c:\\p\\', '2026-12-01T10:00:01.000Z'),
+      rec('3', 'claude', 'C:\\p', '2026-11-29T10:00:00.000Z'),
+      rec('4', 'codex', 'C:\\p', '2026-12-01T10:00:02.000Z'),
+    ],
+  };
+  assert.deepStrictEqual(store.restorable(ix).map((t) => t.app).sort(), ['claude', 'codex']);
+});
+
+test('REGRESSION -- a conversation the agent refused to resume is listed unticked from then on', () => {
+  assert.strictEqual(handoff.resumeRefused('No conversation found with session ID: 8da8b511-8c9b-4890-8c39-33603b6d1110\r\n'), true);
+  assert.strictEqual(handoff.resumeRefused('Welcome back'), false);
+  const ix = { terminals: [{ key: '1', session: 'aaaa' }, { key: '2', session: 'aaaa' }, { key: '3', session: 'bbbb' }] };
+  assert.strictEqual(store.markResumeFailed(ix, 'aaaa', 'T'), true);
+  assert.deepStrictEqual(ix.terminals.map((t) => t.resumeFailedAt), ['T', 'T', undefined]);
+  assert.strictEqual(store.markResumeFailed(ix, 'aaaa', 'T'), false, 'nothing new to write');
+  const { choiceText } = require(path.join(OUT, 'choice.js'));
+  const row = choiceText({ app: 'claude', name: 'x', session: 'aaaa', resumeFailedAt: 'T' }, { title: 't', lastPrompt: 'p' }, true);
+  assert.strictEqual(row.picked, false);
+  assert.match(row.detail, /could not be resumed/);
+});
+
+test('liveClaudeSessions: the conversations of Claude processes that are running, and no dead ones', () => {
+  const resolve = require(path.join(OUT, 'resolve.js'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vi-sessions-'));
+  const filetime = (ms) => String((ms + 11644473600000) * 10000);
+  const born = Date.UTC(2026, 11, 1, 12, 0, 0);
+  fs.writeFileSync(path.join(dir, '100.json'), JSON.stringify({ pid: 100, sessionId: 'live', startedAt: born + 500 }));
+  fs.writeFileSync(path.join(dir, '200.json'), JSON.stringify({ pid: 200, sessionId: 'dead-no-process', startedAt: born }));
+  fs.writeFileSync(path.join(dir, '300.json'), JSON.stringify({ pid: 300, sessionId: 'pid-now-something-else', startedAt: born }));
+  fs.writeFileSync(path.join(dir, '400.json'), JSON.stringify({ pid: 400, sessionId: 'older-than-the-process', startedAt: born - 3600_000 }));
+  fs.writeFileSync(path.join(dir, '100.abc.key'), 'x');
+  const procs = [
+    { pid: 100, ppid: 1, name: 'claude.exe', commandLine: 'claude', started: filetime(born) },
+    { pid: 300, ppid: 1, name: 'chrome.exe', commandLine: 'chrome', started: filetime(born) },
+    { pid: 400, ppid: 1, name: 'claude.exe', commandLine: 'claude', started: filetime(born) },
+  ];
+  assert.deepStrictEqual([...resolve.liveClaudeSessions(procs, dir)], ['live']);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('openAtLastClose: only what was open when the previous window went away is ticked', () => {
+  const { lastActivity, openAtLastClose } = require(path.join(OUT, 'store.js'));
+  const end = '2026-12-03T08:00:00.000Z';
+  const rec = (o) => ({ key: 'k', app: 'claude', session: 's', lastSeen: end, closedAt: end, ...o });
+  const ix = {
+    terminals: [
+      rec({ closedAt: '2026-11-30T08:00:00.000Z', lastSeen: '2026-11-30T08:00:00.000Z' }),
+      rec({ closedAt: end }),
+      // still running on the host: seen by the last scan, never closed
+      rec({ closedAt: null, lastSeen: '2026-12-03T07:59:30.000Z' }),
+      // another tool's record does not say when this window was last alive
+      rec({ source: 'hub', closedAt: null, lastSeen: '2026-12-03T09:00:00.000Z' }),
+    ],
+  };
+  const ended = lastActivity(ix);
+  assert.strictEqual(ended, Date.parse(end));
+  assert.strictEqual(openAtLastClose(rec({ closedAt: end }), ended), true);
+  // a host that went down stamps each record with the last scan that saw it
+  assert.strictEqual(openAtLastClose(rec({ closedAt: '2026-12-03T07:59:15.000Z' }), ended), true);
+  assert.strictEqual(openAtLastClose(rec({ closedAt: '2026-11-30T08:00:00.000Z' }), ended), false);
+  assert.strictEqual(openAtLastClose(rec({ closedAt: end, closedByUser: true }), ended), false);
+  // every terminal of the last window is still alive: nothing older gets ticked in their place
+  const alive = lastActivity({ terminals: [rec({ closedAt: null }), rec({ closedAt: '2026-11-30T08:00:00.000Z' })] });
+  assert.strictEqual(openAtLastClose(rec({ closedAt: '2026-11-30T08:00:00.000Z' }), alive), false);
+  assert.strictEqual(lastActivity({ terminals: [] }), undefined);
+  assert.strictEqual(openAtLastClose(rec({}), undefined), true);
 });

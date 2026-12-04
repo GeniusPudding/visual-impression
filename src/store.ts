@@ -26,6 +26,11 @@ export interface TerminalRecord {
   openedAt: string;
   lastSeen: string;
   closedAt: string | null;
+  /**
+   * The terminal was closed by hand while its window stayed open -- a decision, unlike a window
+   * that was closed or a connection that dropped under it. Listed, never ticked.
+   */
+  closedByUser?: boolean;
   /** The last command run here, for a terminal that is not running an agent. */
   lastCommand: string | null;
   lastCommandAt: string | null;
@@ -46,11 +51,18 @@ export interface TerminalRecord {
   source?: 'hub' | null;
   /** Where it came from, in the writer's words, for the picker. */
   origin?: string | null;
+  /**
+   * When resuming this conversation was last tried and the agent said it has no such conversation.
+   * It is still listed, unticked: offering it ticked again would fail again, on every reopen.
+   */
+  resumeFailedAt?: string | null;
+  /** Position in `window.terminals` when last scanned, so restore order follows the screen rather than history order. */
+  order?: number;
 }
 
 /** The arrangement of the panes, as last read off the screen. */
 export interface LayoutRecord {
-  /** Each tab's terminals, by record key, in pane order. */
+  /** Each tab's terminals, by layout token (`s:<session>` when known, else record key), in pane order. */
   tabs: string[][];
   at: string;
 }
@@ -201,7 +213,7 @@ function orderForScreen(rows: { t: TerminalRecord; at: number }[]): TerminalReco
     previous = closed;
     return { ...r, batch };
   });
-  grouped.sort((a, b) => a.batch - b.batch || a.at - b.at);
+  grouped.sort((a, b) => a.batch - b.batch || (a.t.order ?? a.at) - (b.t.order ?? b.at) || a.at - b.at);
   return grouped.map((r) => r.t);
 }
 
@@ -268,10 +280,48 @@ export function findRecord(
   return legacy;
 }
 
+/**
+ * When this project's terminals were last being watched: the newest moment any record of this
+ * extension's was seen open or marked closed. Read as a window starts, before it writes anything,
+ * this is when the window before it went away -- closed, reloaded, or cut off.
+ */
+export function lastActivity(ix: WorkspaceIndex): number | undefined {
+  let newest: number | undefined;
+  for (const t of ix.terminals) {
+    if (t.source === 'hub') {
+      continue;
+    }
+    const at = Date.parse(t.closedAt ?? t.lastSeen);
+    if (!Number.isNaN(at) && (newest === undefined || at > newest)) {
+      newest = at;
+    }
+  }
+  return newest;
+}
+
+/**
+ * Whether a closed record is one of the terminals that were open when the previous window went
+ * away at `endedAt` -- the set a bare Enter should bring back. Everything older is history: a
+ * conversation finished days ago is still listed, but nobody should have to untick it on every
+ * reopen, or remember which rows were the live ones. A terminal closed by hand is history too.
+ * With no `endedAt` (nothing was recorded before this window) there is nothing to tell apart.
+ */
+export function openAtLastClose(rec: TerminalRecord, endedAt: number | undefined): boolean {
+  if (rec.closedByUser) {
+    return false;
+  }
+  if (endedAt === undefined || !rec.closedAt) {
+    return true;
+  }
+  const at = Date.parse(rec.closedAt);
+  return Number.isNaN(at) || at >= endedAt - BATCH_MS;
+}
+
 export function restorable(
   ix: WorkspaceIndex,
   openKeys: ReadonlySet<string> = new Set(),
   busy: ReadonlySet<string> = new Set(),
+  shellAlive: (t: TerminalRecord) => boolean = () => false,
 ): TerminalRecord[] {
   // A conversation that is running right now is not something to bring back,
   // whichever terminal happens to be holding it. `busy` names the ones being
@@ -284,6 +334,11 @@ export function restorable(
     ix.terminals
       .map((t, at) => ({ t, at }))
       .filter(({ t }) => t.closedAt && !openKeys.has(t.key))
+      // A record can be marked closed while its shell lives on: a remote window that was closed
+      // or lost its connection leaves its terminals running on the host, and they come back one
+      // by one, some of them after the offer was made. Bringing such a conversation "back" would
+      // start a second agent on it beside the first.
+      .filter(({ t }) => !shellAlive(t))
       // A shell that ran nothing has nothing to restore. VS Code revives those
       // itself, with their directory and their scrollback, and offering a
       // fourth empty prompt alongside is noise. The command is judged again
@@ -300,20 +355,33 @@ export function restorable(
   // fresh record of the same shell.
   const seen = new Set<string>();
   return rows.filter((t) => {
+    // An agent whose conversation was never learned is one row per agent and folder too: all
+    // any of them can do is open the agent's own picker, and every reopen that fails to learn the
+    // id leaves another such record behind.
+    const where = (t.cwd || '').replace(/[\\/]+$/, '').toLowerCase();
     const key = t.session
       ? `s:${t.session}`
       : t.app === 'shell'
-        ? `p:${(t.cwd || '').replace(/[\\/]+$/, '').toLowerCase()}|${(t.lastCommand || '').trim()}`
-        : null;
-    if (!key) {
-      return true;
-    }
+        ? `p:${where}|${(t.lastCommand || '').trim()}`
+        : `a:${t.app}|${where}`;
     if (seen.has(key)) {
       return false;
     }
     seen.add(key);
     return true;
   });
+}
+
+/** Note on every record of a conversation that the agent refused to resume it. Returns whether any changed. */
+export function markResumeFailed(ix: WorkspaceIndex, session: string, at: string): boolean {
+  let touched = false;
+  for (const t of ix.terminals) {
+    if (t.session === session && t.resumeFailedAt !== at) {
+      t.resumeFailedAt = at;
+      touched = true;
+    }
+  }
+  return touched;
 }
 
 /**
@@ -371,19 +439,105 @@ function clampSize(n: number): number {
 }
 
 /**
+ * Stable token for a terminal in `ix.layout.tabs`. A conversation keeps its
+ * session id across reopens, reuses and remote reconnects even when its shell
+ * pid changes; terminals without a session fall back to their record key.
+ */
+export function layoutToken(rec: Pick<TerminalRecord, 'key' | 'session'>): string {
+  return rec.session ? `s:${rec.session}` : rec.key;
+}
+
+/**
+ * Resolve raw pid keys inside `tabs` to stable `s:<session>` tokens whenever
+ * `terminals` knows a session for that key, and deduplicate keeping the first
+ * occurrence (newest tabs come first after `mergeLayout`). Keeps indexes
+ * written by earlier versions working without losing their arrangement.
+ */
+export function resolveLayoutTabs(
+  tabs: readonly (readonly string[])[],
+  terminals: readonly Pick<TerminalRecord, 'key' | 'session'>[],
+): string[][] {
+  const byKey = new Map<string, string>();
+  for (const t of terminals) {
+    if (t.session) {
+      byKey.set(t.key, `s:${t.session}`);
+    }
+  }
+  const seen = new Set<string>();
+  const out: string[][] = [];
+  for (const tab of tabs) {
+    const group: string[] = [];
+    for (const raw of tab) {
+      const token = raw.startsWith('s:') ? raw : (byKey.get(raw) ?? raw);
+      if (!seen.has(token)) {
+        seen.add(token);
+        group.push(token);
+      }
+    }
+    if (group.length) {
+      out.push(group);
+    }
+  }
+  return out;
+}
+
+/** Every layout token (both record key and `s:<session>`) still backed by a known record. */
+export function knownLayoutTokens(terminals: readonly Pick<TerminalRecord, 'key' | 'session'>[]): Set<string> {
+  const known = new Set<string>();
+  for (const t of terminals) {
+    known.add(t.key);
+    if (t.session) {
+      known.add(`s:${t.session}`);
+    }
+  }
+  return known;
+}
+
+/**
+ * Mark records still recorded as open as closed when they are neither on screen
+ * in this window nor still running in the host's process table. Records written
+ * by another tool (`source: 'hub'`) are never touched here.
+ */
+export function closeDeadRecords(
+  ix: WorkspaceIndex,
+  openKeys: ReadonlySet<string>,
+  isAlive: (rec: TerminalRecord) => boolean,
+  ownedKeys: ReadonlySet<string> = new Set(),
+  closedAtNow?: string,
+): boolean {
+  let touched = false;
+  for (const t of ix.terminals) {
+    if (t.closedAt || t.source === 'hub' || openKeys.has(t.key)) {
+      continue;
+    }
+    if (!ownedKeys.has(t.key) && isAlive(t)) {
+      continue;
+    }
+    t.closedAt = ownedKeys.has(t.key) && closedAtNow ? closedAtNow : t.lastSeen;
+    touched = true;
+  }
+  return touched;
+}
+
+/**
  * Where each chosen record goes, and in what order to open them.
  *
- * Reuse comes first and preserves the real layout: VS Code rebuilds the
- * arrangement from its own layout record when it revives terminals, so a
- * conversation resumed into one of those lands inside it.
+ * When enough revived shells exist to cover every chosen conversation, reuse
+ * all of them in layout order so VS Code's revived split arrangement survives.
+ * When fewer spare shells exist (for example, a single default shell in a new
+ * Remote SSH or Tunnel window), a remembered multi-pane tab is NEVER torn
+ * apart across `reuse` and newly opened panes -- VS Code cannot split off an
+ * already-open terminal, so tearing a group would shatter the tab. Spares are
+ * still used for remembered single-pane tabs and unremembered terminals.
  *
  * `tabs` is the arrangement read off the screen while the project was last
- * open (see layout.ts), by record key. It decides which conversations share
- * a tab and in what order, which is why the order to open them in is part of
- * the answer: the remembered arrangement, not the picker, settles that.
- * Records it says nothing about -- a conversation from an older session, or
- * one whose terminal was never read -- follow at the end in tabs of
- * `perTab`, which is also what happens when there is no reading at all.
+ * open (see layout.ts), by layout token (`s:<session>` or record key). It
+ * decides which conversations share a tab and in what order, which is why the
+ * order to open them in is part of the answer: the remembered arrangement, not
+ * the picker, settles that. Records it says nothing about -- a conversation
+ * from an older session, or one whose terminal was never read -- follow at the
+ * end in tabs of `perTab`, which is also what happens when there is no reading
+ * at all.
  *
  * Each split names the pane before it, never the tab's first pane. VS Code
  * inserts a split immediately after its parent, so hanging everything off
@@ -406,7 +560,7 @@ export function planByLayout(
   });
   const take = (k: string): number | undefined => slot.get(k)?.shift();
 
-  const groups: number[][] = [];
+  const remembered: number[][] = [];
   for (const tab of tabs) {
     const g: number[] = [];
     for (const k of tab) {
@@ -416,37 +570,34 @@ export function planByLayout(
       }
     }
     if (g.length) {
-      groups.push(g);
+      remembered.push(g);
     }
   }
 
-  const placed = new Set(groups.flat());
+  const placed = new Set(remembered.flat());
   const rest = keys.map((_, i) => i).filter((i) => !placed.has(i));
-  // Terminals being reused are already in a pane of their own, so they are
-  // set aside before the remainder is cut into tabs -- otherwise a reused
-  // one would take up a slot and leave a tab short.
   const spare = Math.max(0, Math.min(keys.length, Math.floor(spares)));
-  const left = Math.max(0, spare - placed.size);
-  if (left) {
-    groups.push(rest.slice(0, left));
-  }
-  for (let i = left; i < rest.length; ) {
-    const size = sizeOfTab(perTab, groups.length - (left ? 1 : 0));
-    groups.push(rest.slice(i, i + size));
-    i += size;
+
+  if (spare >= keys.length) {
+    const order = [...remembered.flat(), ...rest];
+    return { order, plan: order.map(() => ({ kind: 'reuse' as const })) };
   }
 
   const order: number[] = [];
   const plan: Placement[] = [];
-  let reused = 0;
-  for (const g of groups) {
-    let previous = -1; // the last pane in this tab that was actually opened
+  let sparesLeft = spare;
+
+  for (const g of remembered) {
+    if (g.length === 1 && sparesLeft > 0) {
+      order.push(g[0]);
+      plan.push({ kind: 'reuse' });
+      sparesLeft--;
+      continue;
+    }
+    let previous = -1;
     for (const i of g) {
       order.push(i);
-      if (reused < spare) {
-        plan.push({ kind: 'reuse' });
-        reused++;
-      } else if (previous < 0) {
+      if (previous < 0) {
         plan.push({ kind: 'tab' });
         previous = plan.length - 1;
       } else {
@@ -455,6 +606,33 @@ export function planByLayout(
       }
     }
   }
+
+  // Terminals being reused are already in a pane of their own, so they are
+  // set aside before the remainder is cut into tabs -- otherwise a reused
+  // one would take up a slot and leave a tab short.
+  const reuseRest = Math.min(sparesLeft, rest.length);
+  for (let r = 0; r < reuseRest; r++) {
+    order.push(rest[r]);
+    plan.push({ kind: 'reuse' });
+  }
+  let tabIndex = remembered.length;
+  for (let r = reuseRest; r < rest.length; ) {
+    const size = sizeOfTab(perTab, tabIndex);
+    tabIndex++;
+    let previous = -1;
+    for (let j = r; j < Math.min(r + size, rest.length); j++) {
+      order.push(rest[j]);
+      if (previous < 0) {
+        plan.push({ kind: 'tab' });
+        previous = plan.length - 1;
+      } else {
+        plan.push({ kind: 'split', parent: previous });
+        previous = plan.length - 1;
+      }
+    }
+    r += size;
+  }
+
   return { order, plan };
 }
 

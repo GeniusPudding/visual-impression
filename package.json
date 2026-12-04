@@ -2,7 +2,7 @@
   "name": "visual-impression",
   "displayName": "Visual Impression",
   "description": "Restore the AI coding conversation that was running in each terminal, per project. Works locally, over Remote SSH and over VS Code Tunnels.",
-  "version": "0.4.3",
+  "version": "0.4.5",
   "publisher": "geniuspudding",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -157,6 +157,7 @@
     "test": "npm run compile && node --test",
     "lint": "eslint src test integration",
     "test:vscode": "npm run compile && node scripts/run-integration.mjs",
+    "test:remote": "npm run compile && node scripts/run-remote.mjs",
     "check": "npm run lint && npm test && npm run test:vscode"
   },
   "devDependencies": {

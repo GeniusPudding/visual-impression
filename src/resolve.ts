@@ -40,7 +40,7 @@ export async function resolveTerminal(shellPid: number, cwd: string): Promise<Re
 
   const claude = kids.find(isClaude);
   if (claude) {
-    const m = readClaudeSession(claude.pid);
+    const m = readClaudeSession(claude);
     const session = m?.sessionId ?? fromCommandLine(claude);
     return { app: 'claude', session, title: m?.name ?? null, agentPid: claude.pid, explicit: Boolean(session) };
   }
@@ -175,18 +175,75 @@ interface ClaudeSession {
   sessionId: string;
   cwd: string;
   name?: string;
+  /** When the session began, in ms since 1970. */
+  startedAt?: number;
   updatedAt?: number;
   status?: string;
 }
 
-/** Claude publishes a live pid -> session map. When it is there, it is the truth. */
-function readClaudeSession(pid: number): ClaudeSession | null {
+/**
+ * Claude publishes a live pid -> session map. When it is there, it is the truth -- for the process
+ * that wrote it. A Claude that is killed (a closed window, a dropped tunnel) leaves its record
+ * behind, and one that never writes one (a session started inside another, or still at the trust
+ * prompt) can be handed the dead one's pid: the record then names a stranger's conversation.
+ */
+function readClaudeSession(proc: Proc): ClaudeSession | null {
   try {
-    const file = path.join(os.homedir(), '.claude', 'sessions', `${pid}.json`);
-    return JSON.parse(fs.readFileSync(file, 'utf8')) as ClaudeSession;
+    const file = path.join(os.homedir(), '.claude', 'sessions', `${proc.pid}.json`);
+    const m = JSON.parse(fs.readFileSync(file, 'utf8')) as ClaudeSession;
+    return recordPredates(m.startedAt, proc.started) ? null : m;
   } catch {
     return null;
   }
+}
+
+/**
+ * Every Claude conversation running on this machine right now, in any window or terminal: the
+ * session each live Claude process has published. A conversation on this list is not one to bring
+ * back, wherever it is running.
+ */
+export function liveClaudeSessions(procs: readonly Proc[], dir: string = path.join(os.homedir(), '.claude', 'sessions')): Set<string> {
+  const out = new Set<string>();
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return out;
+  }
+  const byPid = new Map(procs.map((p) => [p.pid, p]));
+  for (const name of names) {
+    const m = /^(\d+)\.json$/.exec(name);
+    const proc = m ? byPid.get(Number(m[1])) : undefined;
+    if (!proc || !isClaude(proc)) {
+      continue;
+    }
+    try {
+      const rec = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')) as ClaudeSession;
+      if (rec.sessionId && !recordPredates(rec.startedAt, proc.started)) {
+        out.add(rec.sessionId);
+      }
+    } catch {
+      /* half-written or gone */
+    }
+  }
+  return out;
+}
+
+/** Seconds between a process starting and Claude writing its record that are still the same run. */
+const RECORD_SLACK_MS = 5000;
+/** Milliseconds between 1601 (Windows FILETIME) and 1970. */
+const FILETIME_EPOCH_MS = 11_644_473_600_000;
+
+/**
+ * Whether a session record was written before the process now holding its pid even started, which
+ * makes it some earlier process's. Decided only where the process table states a wall-clock start
+ * (Windows); elsewhere the record is taken at its word, as before.
+ */
+export function recordPredates(recordStartedAt: number | undefined, procStarted: string | undefined): boolean {
+  if (typeof recordStartedAt !== 'number' || !procStarted || !/^\d{16,}$/.test(procStarted)) {
+    return false;
+  }
+  return recordStartedAt < Number(procStarted) / 10_000 - FILETIME_EPOCH_MS - RECORD_SLACK_MS;
 }
 
 // -------------------------------------------------------- antigravity cli --

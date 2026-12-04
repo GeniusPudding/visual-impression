@@ -82,6 +82,36 @@ export function handoffEnv(req: HandoffRequest): Record<string, string> {
   return env;
 }
 
+// What a Claude Code session hands to the programs it starts. A VS Code server that was itself
+// started from inside a session (a tunnel launched by an agent, say) passes these on to every
+// terminal it opens, and a Claude started there believes it is that session's child: it saves no
+// transcript and publishes no session record, so nothing it does can ever be resumed.
+const SESSION_ENV = [
+  'CLAUDECODE',
+  'CLAUDE_PID',
+  'CLAUDE_EFFORT',
+  'CLAUDE_CODE_CHILD_SESSION',
+  'CLAUDE_CODE_CHILD_NOTES_DIR',
+  'CLAUDE_CODE_ENTRYPOINT',
+  'CLAUDE_CODE_EXECPATH',
+  'CLAUDE_CODE_MESSAGING_SOCKET',
+  'CLAUDE_CODE_MESSAGING_TOKEN',
+  'CLAUDE_CODE_SESSION_ATTENDED',
+  'CLAUDE_CODE_SESSION_ID',
+];
+
+/**
+ * The session variables this process inherited and its terminals must not, or none when it was
+ * not born inside a Claude Code session. Settings the owner made (CLAUDE_CONFIG_DIR and the like)
+ * are never on the list.
+ */
+export function inheritedSessionEnv(env: Record<string, string | undefined>): string[] {
+  if (!env.CLAUDE_CODE_CHILD_SESSION) {
+    return [];
+  }
+  return SESSION_ENV.filter((k) => env[k] !== undefined);
+}
+
 /** One argument, quoted for the shell the terminal runs. */
 export function quoteFor(text: string, shell: ShellKind): string {
   if (shell === 'powershell') {
@@ -147,8 +177,8 @@ const MODES_OFF = ['?1049l', '?1000l', '?1002l', '?1003l', '?1004l', '?1006l', '
  * The command that switches those modes off, on its own line. The agent restores the terminal
  * itself only on a clean exit; after a crash or a kill the shell that takes the terminal over
  * prints every mouse move as `[<35;10;1M`. With shell integration the extension hears the agent
- * exit and types this then, and only when the exit was not clean -- so the agent's own line stays
- * readable and nothing is typed when nothing is wrong.
+ * exit and types this then, and only when the agent left such a mode on (see ModeWatch) -- so the
+ * agent's own line stays readable and nothing is typed when nothing is wrong.
  */
 export function resetCommand(shell: ShellKind): string {
   if (shell === 'powershell') {
@@ -171,9 +201,80 @@ export function resetAfter(shell: ShellKind): string {
   return (shell === 'cmd' ? ' & ' : '; ') + resetCommand(shell);
 }
 
-/** Whether an exit the shell reported calls for the reset: anything but a clean 0, the unknown included. */
-export function needsReset(exitCode: number | undefined): boolean {
-  return exitCode !== 0;
+/**
+ * Whether the terminal needs the reset once the agent is gone. `left` is what watching its output
+ * said (see ModeWatch): the modes are still on, they are not, or -- undefined -- nothing could be
+ * watched. Only then is the exit code asked, where anything but a clean 0 counts, the unknown
+ * included. An agent that never got as far as the screen (`No conversation found`, a typo, a
+ * missing binary) exits non-zero too, and typing a line of escape codes after it helps nobody.
+ */
+export function needsReset(exitCode: number | undefined, left?: boolean): boolean {
+  return left ?? exitCode !== 0;
+}
+
+// The modes whose being left on breaks the shell that follows: the alternate screen, mouse and
+// focus reporting. Bracketed paste and win32-input-mode are the shell's and the pty's own to
+// manage, so they are switched off by the reset but never the reason for one.
+const WATCHED = new Set(['1049', '1000', '1002', '1003', '1004', '1006', '1015']);
+
+const ESC = String.fromCharCode(27);
+const CUT_ESCAPE = new RegExp(ESC + '(?:\\[[?<>]?[\\d;]*)?$');
+const MODE_CHANGE = new RegExp(ESC + '\\[(?:\\?([\\d;]+)([hl])|([<>])(\\d*)u)', 'g');
+
+/**
+ * Follows a terminal's raw output and knows which of those modes the program in it has switched
+ * on and not off again, plus a hidden cursor and the kitty keyboard protocol. What reaches the
+ * terminal is the truth about its state, whatever the exit code says.
+ */
+export class ModeWatch {
+  private readonly on = new Set<string>();
+  private kitty = 0;
+  private hidden = false;
+  private carry = '';
+  private seen = false;
+
+  feed(chunk: string): void {
+    if (!chunk) {
+      return;
+    }
+    this.seen = true;
+    let text = this.carry + chunk;
+    // An escape sequence cut by the end of the chunk waits for the rest of it.
+    const cut = CUT_ESCAPE.exec(text);
+    this.carry = cut ? cut[0] : '';
+    if (cut) {
+      text = text.slice(0, cut.index);
+    }
+    for (const m of text.matchAll(MODE_CHANGE)) {
+      if (m[3] === '>') {
+        this.kitty++;
+      } else if (m[3] === '<') {
+        this.kitty = Math.max(0, this.kitty - (Number(m[4]) || 1));
+      } else {
+        for (const mode of m[1].split(';')) {
+          if (mode === '25') {
+            this.hidden = m[2] === 'l';
+          } else if (WATCHED.has(mode)) {
+            if (m[2] === 'h') {
+              this.on.add(mode);
+            } else {
+              this.on.delete(mode);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /** Whether anything is still on; undefined when no output was ever seen, so nothing is known. */
+  get left(): boolean | undefined {
+    return this.seen ? this.on.size > 0 || this.kitty > 0 || this.hidden : undefined;
+  }
+}
+
+/** Whether what an agent printed before it left says it has no such conversation to resume. */
+export function resumeRefused(output: string): boolean {
+  return /No conversation found with session ID/i.test(output);
 }
 
 /** Which quoting a shell wants, from its executable path. */

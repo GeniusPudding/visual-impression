@@ -10,6 +10,7 @@ tsconfig.json
 **/*.ts
 scripts/make-icon.py
 scripts/run-integration.mjs
+scripts/run-remote.mjs
 docs/**
 .github/**
 *.vsix
