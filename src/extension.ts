@@ -17,6 +17,7 @@ import {
   migrateLegacyIndex,
   readIndex,
   restorable,
+  splitOffer,
   setStateDir,
   layoutOfPlan,
   layoutToken,
@@ -60,7 +61,7 @@ import { SHELL_READY_TIMEOUT_MS, waitQuiet, whenReady } from './ready';
 import { codexThreadName, invalidateRolloutCache, listRollouts, resolveTerminal, settleCodexSessions, liveClaudeSessions } from './resolve';
 import type { Resolved } from './resolve';
 import { conversationExists, getPreview, oneLine } from './preview';
-import { choiceText, noSessionNote } from './choice';
+import { choiceText, noSessionNote, openWhere } from './choice';
 
 /** Terminals this window owns, so a scan can tell them from another window's records. */
 const liveKeys = new WeakMap<vscode.Terminal, string>();
@@ -562,6 +563,7 @@ async function scan(folder: string): Promise<void> {
       rec.cwd = cwd;
       rec.shellPid = pid;
       rec.order = order;
+      rec.window = windowKind();
       rec.lastSeen = now;
       rec.closedAt = null;
       delete rec.closedByUser;
@@ -662,7 +664,8 @@ function showCount(ix: WorkspaceIndex, openKeys: ReadonlySet<string>, procs: Pro
   if (!status) {
     return;
   }
-  const n = restorable(ix, openKeys, liveClaudeSessions(procs), shellAliveIn(procs), openElsewhereIn(procs)).filter(wouldTick).length;
+  const offered = restorable(ix, openKeys, liveClaudeSessions(procs), shellAliveIn(procs), openElsewhereIn(procs));
+  const n = splitOffer(offered).shown.filter(wouldTick).length;
   if (!n) {
     status.hide();
     return;
@@ -752,7 +755,13 @@ function keyFor(_term: vscode.Terminal, pid: number): string {
 // --------------------------------------------------------------- restore ----
 
 interface Choice extends vscode.QuickPickItem {
-  rec: TerminalRecord;
+  /** Absent on the one row that is not a terminal: the request to list older conversations too. */
+  rec?: TerminalRecord;
+}
+
+/** This window's kind, as written on the records it scans: see `TerminalRecord.window`. */
+function windowKind(): string {
+  return vscode.env.remoteName || 'local';
 }
 
 /**
@@ -828,7 +837,7 @@ async function restoreTerminals(folder: string, handed?: Handed): Promise<void> 
   }
 
   const previews = cfg('showPreviews', true);
-  const items: Choice[] = candidates.map((rec) => {
+  const itemFor = (rec: TerminalRecord, kept?: ReadonlySet<string>): Choice => {
     const p = previews && rec.session ? getPreview(rec.app, rec.session, rec.cwd) : null;
     // Conversations are pre-checked so that Enter alone brings the project
     // back; plain shells and conversations whose log is gone are not.
@@ -839,24 +848,54 @@ async function restoreTerminals(folder: string, handed?: Handed): Promise<void> 
       description: [
         rec.app,
         rec.origin,
-        rec.closedAt ? ago(rec.closedAt) : 'open in another window now',
+        rec.closedAt ? ago(rec.closedAt) : openWhere(rec.window),
         rec.closedByUser ? 'closed by hand' : '',
       ]
         .filter(Boolean)
         .join('  ·  '),
       detail: text.detail,
       // Ticked: what was open when the window last went away. Older conversations stay listed.
-      picked: text.picked && openAtLastClose(rec, previousEnd),
+      // Once the list has been widened, the ticks are the ones already made, nothing more.
+      picked: kept ? kept.has(rec.key) : text.picked && openAtLastClose(rec, previousEnd),
     };
-  });
+  };
 
-  const picked = await vscode.window.showQuickPick(items, {
-    canPickMany: true,
-    title: 'Restore terminals',
-    placeHolder: 'Ticked: open in another window now, or open when this window last closed. Older ones are listed unticked',
-    matchOnDetail: true,
-  });
-  if (!picked?.length) {
+  // While another window has conversations open, they are the list; the closed history waits
+  // behind one last row. Ticking that row and pressing Enter shows the list again with everything
+  // in it and the ticks kept.
+  let { shown, older } = splitOffer(candidates);
+  let kept: Set<string> | undefined;
+  let picked: Choice[] | undefined;
+  for (;;) {
+    const items: Choice[] = shown.map((rec) => itemFor(rec, kept));
+    if (older.length) {
+      items.push(
+        { label: '', kind: vscode.QuickPickItemKind.Separator },
+        {
+          label: `$(history) Show ${older.length} older conversation${older.length === 1 ? '' : 's'} too…`,
+          description: 'closed earlier',
+          detail: 'Tick this row and press Enter to list them as well',
+          picked: false,
+        },
+      );
+    }
+    picked = await vscode.window.showQuickPick(items, {
+      canPickMany: true,
+      title: 'Restore terminals',
+      placeHolder: older.length
+        ? 'Open in another window now. Enter brings the ticked ones here'
+        : 'Ticked: open in another window now, or open when this window last closed. Older ones are listed unticked',
+      matchOnDetail: true,
+    });
+    if (!picked?.some((c) => !c.rec)) {
+      break;
+    }
+    kept = new Set(picked.flatMap((c) => (c.rec ? [c.rec.key] : [])));
+    shown = candidates;
+    older = [];
+  }
+  const chosen = (picked ?? []).flatMap((c) => (c.rec ? [c.rec] : []));
+  if (!chosen.length) {
     return;
   }
   // The hand-off's terminal can still read as a bare shell while its agent
@@ -870,7 +909,7 @@ async function restoreTerminals(folder: string, handed?: Handed): Promise<void> 
   const ixNow = readIndex(folder);
   const tabs = resolveLayoutTabs(ixNow.layout?.tabs ?? [], ixNow.terminals);
   const { order, plan } = planByLayout(
-    picked.map((c) => layoutToken(c.rec)),
+    chosen.map((rec) => layoutToken(rec)),
     tabs,
     spare.length,
     cfg<TabSizes>('restoreTerminalsPerTab', 3),
@@ -887,7 +926,7 @@ async function restoreTerminals(folder: string, handed?: Handed): Promise<void> 
   const orderedRecs: TerminalRecord[] = [];
   order.forEach((pick, i) => {
     const where = plan[i];
-    const rec = picked[pick].rec;
+    const rec = chosen[pick];
     orderedRecs[i] = rec;
     opened[i] = openFor(
       folder,
@@ -1033,7 +1072,8 @@ function iconFor(app: App): string {
 }
 
 async function offerRestoreOnStartup(folder: string, handed?: Handed): Promise<void> {
-  const offered = await offerable(folder, handed);
+  // Counted over what the picker will show: history hidden behind its last row is not announced.
+  const offered = splitOffer(await offerable(folder, handed)).shown;
   const n = offered.filter(wouldTick).length;
   const elsewhere = offered.filter((t) => !t.closedAt && wouldTick(t)).length;
   const shells = offered.length - n;
@@ -1326,7 +1366,13 @@ async function showStatus(folder: string): Promise<void> {
 function row(t: TerminalRecord): string {
   const p = cfg('showPreviews', true) && t.session ? getPreview(t.app, t.session, t.cwd) : null;
   const title = p?.title ?? t.title ?? t.name;
-  const when = t.closedAt ? `closed ${ago(t.closedAt)}` : t.source === 'hub' ? 'open elsewhere' : 'open';
+  const when = t.closedAt
+    ? `closed ${ago(t.closedAt)}`
+    : t.source === 'hub'
+      ? 'open elsewhere'
+      : ownedKeys.has(t.key)
+        ? 'open in this window'
+        : openWhere(t.window);
   const parts = [`- **[${t.app}]** ${title}${t.origin ? ` (${t.origin})` : ''} — _${when}_`];
   if (p?.lastPrompt) {
     parts.push(`  - › ${oneLine(p.lastPrompt, 140)}`);

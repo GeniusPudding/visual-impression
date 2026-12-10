@@ -94,6 +94,16 @@ windows wrote. The routine is
    conversation comes back in its own terminal, resumed by id, running on
    the desktop.
 
+While the desktop's window is open, the picker lists only what is open over
+there, each row saying where: `open in the machine's own window now` for the
+desktop's window, `open in a remote window now (tunnel)` for another laptop's.
+Conversations closed earlier wait behind the last row, `Show N older
+conversations too…` -- tick it and press Enter to list them as well. It works
+the same in the other direction: back at the desktop, its window offers what
+the laptop opened. A window still running a build older than 0.4.8 does not
+say which kind it is, and its rows read `open in another window now` until
+that window is reloaded.
+
 A conversation still open in the desktop's window is then open twice, there
 and in the laptop's window. Use one at a time: both agents write to the same
 conversation.
@@ -126,7 +136,7 @@ pid directly, and it already knows the workspace.
 | Command | What it does |
 |---|---|
 | `Visual Impression: Restore terminals` | pick from the agent terminals recorded in this project and bring them back, conversation and all |
-| `Visual Impression: Show tracked terminals` | a read-only markdown view of what is open and what can be recovered |
+| `Visual Impression: Show tracked terminals` | a read-only markdown view of what is open -- in this window, the machine's own, or a remote one -- and what can be recovered |
 | `Visual Impression: Remember the terminal layout` | read which terminals share a tab now, so a restore can rebuild it |
 | `Visual Impression: Forget this workspace's history` | delete this project's index |
 

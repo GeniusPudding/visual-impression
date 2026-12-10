@@ -6,6 +6,29 @@ follows [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.8] - 2026-12-10
+
+### Changed
+
+- While another window has conversations open, the restore picker lists only
+  those. The closed history used to follow them in the same list, so picking
+  work up over a tunnel meant reading past days-old rows to find the five that
+  were on the other screen. It now waits behind one last row, `Show N older
+  conversations too…`: tick it and press Enter and the list comes back with
+  everything in it and the ticks kept. The startup notification and the
+  status-bar count announce what the picker shows. A window reopened with
+  nothing open elsewhere lists its history as before.
+
+### Added
+
+- A conversation open in another window says which kind: `open in the
+  machine's own window now` or `open in a remote window now (tunnel)`. Each
+  window writes its kind (`local`, or VS Code's remote name) on the records it
+  scans, as `window`. A window still running an older build writes none, and
+  its rows read `open in another window now` until it is reloaded.
+  **Show tracked terminals** tells this window's terminals (`open in this
+  window`) from the other windows' the same way.
+
 ## [0.4.7] - 2026-12-10
 
 ### Fixed

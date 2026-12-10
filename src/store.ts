@@ -56,6 +56,12 @@ export interface TerminalRecord {
    * It is still listed, unticked: offering it ticked again would fail again, on every reopen.
    */
   resumeFailedAt?: string | null;
+  /**
+   * The kind of window whose scan last saw it: `local` for a window on the machine itself, else
+   * VS Code's name for the remote it was reached through (`tunnel`, `ssh-remote`, ...). Absent on
+   * records written by a build older than 0.4.8.
+   */
+  window?: string | null;
   /** Position in `window.terminals` when last scanned, so restore order follows the screen rather than history order. */
   order?: number;
 }
@@ -405,6 +411,18 @@ export function restorable(
     seen.add(key);
     return true;
   });
+}
+
+/**
+ * What of an offer is on screen at first. While another window has conversations open, those are
+ * the whole list: picking work up from another computer means taking what is on the other screen
+ * now, and closed history beside it is rows to read past. `older` is that history, one step away.
+ * With nothing open elsewhere (the window was closed and is reopened) everything is shown, as
+ * before.
+ */
+export function splitOffer(rows: TerminalRecord[]): { shown: TerminalRecord[]; older: TerminalRecord[] } {
+  const open = rows.filter((t) => !t.closedAt);
+  return open.length ? { shown: open, older: rows.filter((t) => t.closedAt) } : { shown: rows, older: [] };
 }
 
 /** Note on every record of a conversation that the agent refused to resume it. Returns whether any changed. */

@@ -1701,6 +1701,37 @@ test('restorable: conversations open in another window are all offered, ahead of
   assert.deepStrictEqual(rows.map((t) => t.key), ['21', '20', '22', '1']);
 });
 
+test('splitOffer: while another window has conversations open, closed history waits behind them', () => {
+  const old = '2026-12-01T10:00:00.000Z';
+  const ix = {
+    terminals: [
+      { key: '1', app: 'claude', session: 'old1', cwd: 'C:\\p', closedAt: old, shellPid: 1 },
+      { key: '2', app: 'codex', session: 'old2', cwd: 'C:\\p', closedAt: old, shellPid: 2 },
+      { key: '20', app: 'agy', session: 'agyA', cwd: 'C:\\p', closedAt: null, shellPid: 20, window: 'local' },
+      { key: '21', app: 'claude', session: 'cl1', cwd: 'C:\\p', closedAt: null, shellPid: 21, window: 'tunnel' },
+    ],
+  };
+  const rows = store.restorable(ix, new Set(), new Set(), () => false, (t) => t.shellPid >= 20);
+  const { shown, older } = store.splitOffer(rows);
+  assert.deepStrictEqual(shown.map((t) => t.key), ['20', '21'], 'only what is open over there is listed at first');
+  assert.deepStrictEqual(older.map((t) => t.key).sort(), ['1', '2'], 'and the history is one step away, none of it lost');
+  // a window reopened with nothing open elsewhere lists its history as it always did
+  const reopened = store.restorable(ix);
+  assert.deepStrictEqual(store.splitOffer(reopened), { shown: reopened, older: [] });
+  assert.deepStrictEqual(store.splitOffer([]), { shown: [], older: [] });
+});
+
+test('openWhere: an open conversation says which kind of window holds it', () => {
+  const { openWhere } = require(path.join(OUT, 'choice.js'));
+  assert.strictEqual(openWhere('local'), "open in the machine's own window now");
+  assert.strictEqual(openWhere('tunnel'), 'open in a remote window now (tunnel)');
+  assert.strictEqual(openWhere('ssh-remote'), 'open in a remote window now (ssh)');
+  assert.strictEqual(openWhere('wsl'), 'open in a remote window now (wsl)');
+  // a window still running a build that does not write its kind
+  assert.strictEqual(openWhere(undefined), 'open in another window now');
+  assert.strictEqual(openWhere(null), 'open in another window now');
+});
+
 test('restorable: a conversation already in this window is not offered again from another one', () => {
   const ix = {
     terminals: [

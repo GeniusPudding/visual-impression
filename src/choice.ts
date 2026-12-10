@@ -28,6 +28,21 @@ export function noSessionNote(app: string): string {
   return `no session id recorded — reopening gives you ${app}'s own picker`;
 }
 
+/**
+ * Where a conversation that is open right now is open, from the kind of window that recorded it.
+ * `local` is a window on the machine the terminals run on; anything else is VS Code's name for the
+ * remote it was opened through. A record with no kind was written by an older build.
+ */
+export function openWhere(window: string | null | undefined): string {
+  if (!window) {
+    return 'open in another window now';
+  }
+  if (window === 'local') {
+    return "open in the machine's own window now";
+  }
+  return `open in a remote window now (${window === 'ssh-remote' ? 'ssh' : window})`;
+}
+
 function appName(app: string): string {
   return app === 'codex' ? 'Codex' : app === 'claude' ? 'Claude' : app === 'agy' ? 'Antigravity' : app;
 }
