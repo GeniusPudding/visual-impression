@@ -792,7 +792,10 @@ function shellAliveIn(procs: Proc[]): (t: TerminalRecord) => boolean {
  * shell lives on too, but nobody is watching it, and it is about to reconnect into this window.
  */
 function openElsewhereIn(procs: Proc[]): (t: TerminalRecord) => boolean {
-  const alive = shellAliveIn(procs);
+  // Aliveness here is the pid being a shell at all, not the exact start time `shellAliveIn` asks
+  // for: a window still running a build from before start times were recorded writes none, and
+  // the freshness of its own writes already rules out a pid that merely came round again.
+  const alive = (t: TerminalRecord): boolean => isShellAlive(procs, t.shellPid, t.shellStarted);
   const freshMs = Math.max(10, cfg('scanIntervalSeconds', 45)) * 2000 + 30_000;
   const now = Date.now();
   return (t) => alive(t) && now - Date.parse(t.lastSeen) <= freshMs;

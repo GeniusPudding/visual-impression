@@ -6,6 +6,15 @@ follows [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.7] - 2026-12-10
+
+### Fixed
+
+- A conversation open in another window is recognised when that window still
+  runs a build from before shell start times were recorded (0.4.3 and older).
+  0.4.6 asked for a matching start time, such a window writes none, and so
+  nothing of it was offered.
+
 ## [0.4.6] - 2026-12-10
 
 ### Changed
