@@ -1679,3 +1679,43 @@ test('openAtLastClose: only what was open when the previous window went away is 
   assert.strictEqual(lastActivity({ terminals: [] }), undefined);
   assert.strictEqual(openAtLastClose(rec({}), undefined), true);
 });
+
+test('restorable: conversations open in another window are all offered, ahead of closed history', () => {
+  const old = '2026-12-01T10:00:00.000Z';
+  const ix = {
+    terminals: [
+      { key: '1', app: 'claude', session: 'old1', cwd: 'C:\\p', closedAt: old, shellPid: 1 },
+      { key: '20', app: 'agy', session: 'agyB', cwd: 'C:\\p', closedAt: null, shellPid: 20, order: 1 },
+      { key: '21', app: 'agy', session: 'agyA', cwd: 'C:\\p', closedAt: null, shellPid: 21, order: 0 },
+      { key: '22', app: 'claude', session: 'cl1', cwd: 'C:\\p', closedAt: null, shellPid: 22, order: 2 },
+      { key: '23', app: 'shell', session: null, cwd: 'C:\\p', closedAt: null, shellPid: 23, lastCommand: 'npm test' },
+      // an older, closed record of a conversation that is open over there: one row, the open one
+      { key: '2', app: 'claude', session: 'cl1', cwd: 'C:\\p', closedAt: old, shellPid: 2 },
+    ],
+  };
+  const elsewhere = (t) => t.shellPid >= 20;
+  // without proof that another window holds them, nothing changes
+  assert.deepStrictEqual(store.restorable(ix).map((t) => t.session), ['old1']);
+  // a live Claude on the machine does not hide the row for the window that is running it
+  const rows = store.restorable(ix, new Set(), new Set(['cl1']), () => false, elsewhere);
+  assert.deepStrictEqual(rows.map((t) => t.key), ['21', '20', '22', '1']);
+});
+
+test('restorable: a conversation already in this window is not offered again from another one', () => {
+  const ix = {
+    terminals: [
+      { key: '20', app: 'agy', session: 'agyA', cwd: 'C:\\p', closedAt: null, shellPid: 20 },
+      { key: '30', app: 'agy', session: 'agyA', cwd: 'C:\\p', closedAt: null, shellPid: 30 },
+      { key: '21', app: 'claude', session: 'cl1', cwd: 'C:\\p', closedAt: null, shellPid: 21 },
+      { key: 'hub:h1', app: 'claude', session: 'h1', cwd: 'C:\\p', closedAt: null, shellPid: 40, source: 'hub' },
+    ],
+  };
+  const elsewhere = () => true;
+  // 30 is on this window's screen: its own row is out, and so is the other window's copy
+  assert.deepStrictEqual(store.restorable(ix, new Set(['30']), new Set(), () => false, elsewhere).map((t) => t.key), ['21']);
+  // the one a hand-off is starting here is held back too
+  assert.deepStrictEqual(
+    store.restorable(ix, new Set(['30']), new Set(), () => false, elsewhere, new Set(['cl1'])).map((t) => t.key),
+    [],
+  );
+});

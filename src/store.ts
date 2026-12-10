@@ -317,20 +317,54 @@ export function openAtLastClose(rec: TerminalRecord, endedAt: number | undefined
   return Number.isNaN(at) || at >= endedAt - BATCH_MS;
 }
 
+/**
+ * Whether a record is a terminal open in another window right now -- the desktop's own window,
+ * seen from a tunnel or SSH window on the same folder. `openElsewhere` is the caller's proof (its
+ * shell is in the process table and its window is still writing to the index); a record on this
+ * window's screen, one another tool owns, and a plain shell are never that.
+ */
+function isOpenElsewhere(
+  t: TerminalRecord,
+  openKeys: ReadonlySet<string>,
+  openElsewhere: (t: TerminalRecord) => boolean,
+): boolean {
+  return !t.closedAt && t.source !== 'hub' && t.app !== 'shell' && !openKeys.has(t.key) && openElsewhere(t);
+}
+
 export function restorable(
   ix: WorkspaceIndex,
   openKeys: ReadonlySet<string> = new Set(),
   busy: ReadonlySet<string> = new Set(),
   shellAlive: (t: TerminalRecord) => boolean = () => false,
+  openElsewhere: (t: TerminalRecord) => boolean = () => false,
+  starting: ReadonlySet<string> = new Set(),
 ): TerminalRecord[] {
-  // A conversation that is running right now is not something to bring back,
-  // whichever terminal happens to be holding it. `busy` names the ones being
-  // started this moment (a hand-off), which no record says are open yet.
+  // Conversations open in another window on this folder come first, and all of them: carrying on
+  // from another computer means picking up what is on the other screen now, not what was closed
+  // there last week. Only a conversation already in this window, or being started in it this
+  // moment (`starting`), is held back -- a second terminal on it here would be a duplicate.
+  const here = new Set([
+    ...starting,
+    ...ix.terminals
+      .filter((t) => !t.closedAt && t.session && (openKeys.has(t.key) || t.source === 'hub'))
+      .map((t) => t.session as string),
+  ]);
+  const elsewhere = ix.terminals
+    .map((t, at) => ({ t, at }))
+    .filter(({ t }) => isOpenElsewhere(t, openKeys, openElsewhere))
+    .filter(({ t }) => !t.session || !here.has(t.session))
+    .sort((a, b) => (a.t.order ?? a.at) - (b.t.order ?? b.at) || a.at - b.at)
+    .map(({ t }) => t);
+
+  // A closed record's conversation that is running right now is not something to bring back,
+  // whichever terminal happens to be holding it. `busy` names the ones no record says are open:
+  // a hand-off being started, a Claude running outside VS Code.
   const live = new Set([
     ...busy,
+    ...starting,
     ...ix.terminals.filter((t) => !t.closedAt && t.session).map((t) => t.session as string),
   ]);
-  const rows = orderForScreen(
+  const closed = orderForScreen(
     ix.terminals
       .map((t, at) => ({ t, at }))
       .filter(({ t }) => t.closedAt && !openKeys.has(t.key))
@@ -346,6 +380,7 @@ export function restorable(
       .filter(({ t }) => t.app !== 'shell' || (t.lastCommand && isWorthRecording(t.lastCommand)))
       .filter(({ t }) => !t.session || !live.has(t.session)),
   );
+  const rows = [...elsewhere, ...closed];
 
   // One row per conversation. Records are keyed by pid, so every reopen of
   // the window writes the same conversation again under a new key; the newest

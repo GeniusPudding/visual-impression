@@ -662,7 +662,7 @@ function showCount(ix: WorkspaceIndex, openKeys: ReadonlySet<string>, procs: Pro
   if (!status) {
     return;
   }
-  const n = restorable(ix, openKeys, liveClaudeSessions(procs), shellAliveIn(procs)).filter(wouldTick).length;
+  const n = restorable(ix, openKeys, liveClaudeSessions(procs), shellAliveIn(procs), openElsewhereIn(procs)).filter(wouldTick).length;
   if (!n) {
     status.hide();
     return;
@@ -786,15 +786,34 @@ function shellAliveIn(procs: Proc[]): (t: TerminalRecord) => boolean {
 }
 
 /**
- * What can be brought back right now: the closed records, minus every conversation that is in
- * fact running -- in a terminal of this window, in one still reconnecting, in another window, or
- * in a terminal outside VS Code altogether.
+ * Whether a record still marked open is a terminal of another window that is open right now: its
+ * shell is provably running, and that window's own scan wrote to the record within the last few
+ * polls. The second half is what tells it from a terminal of a window that was cut off -- that
+ * shell lives on too, but nobody is watching it, and it is about to reconnect into this window.
+ */
+function openElsewhereIn(procs: Proc[]): (t: TerminalRecord) => boolean {
+  const alive = shellAliveIn(procs);
+  const freshMs = Math.max(10, cfg('scanIntervalSeconds', 45)) * 2000 + 30_000;
+  const now = Date.now();
+  return (t) => alive(t) && now - Date.parse(t.lastSeen) <= freshMs;
+}
+
+/**
+ * What can be brought back right now: every conversation open in another window on this folder
+ * (the desktop's, seen from a tunnel), then the closed records -- minus those whose conversation
+ * is in fact running in a terminal of this window, in one still reconnecting, or outside VS Code.
  */
 async function offerable(folder: string, handed?: Handed): Promise<TerminalRecord[]> {
   invalidateProcessCache();
   const [openKeys, procs] = await Promise.all([openKeysNow(), listProcesses()]);
-  const busy = new Set([...busyOf(handed), ...liveClaudeSessions(procs)]);
-  return restorable(readIndex(folder), openKeys, busy, shellAliveIn(procs));
+  return restorable(
+    readIndex(folder),
+    openKeys,
+    liveClaudeSessions(procs),
+    shellAliveIn(procs),
+    openElsewhereIn(procs),
+    busyOf(handed),
+  );
 }
 
 async function restoreTerminals(folder: string, handed?: Handed): Promise<void> {
@@ -814,7 +833,12 @@ async function restoreTerminals(folder: string, handed?: Handed): Promise<void> 
     return {
       rec,
       label: `$(${iconFor(rec.app)}) ${text.title}`,
-      description: [rec.app, rec.origin, ago(rec.closedAt!), rec.closedByUser ? 'closed by hand' : '']
+      description: [
+        rec.app,
+        rec.origin,
+        rec.closedAt ? ago(rec.closedAt) : 'open in another window now',
+        rec.closedByUser ? 'closed by hand' : '',
+      ]
         .filter(Boolean)
         .join('  ·  '),
       detail: text.detail,
@@ -826,7 +850,7 @@ async function restoreTerminals(folder: string, handed?: Handed): Promise<void> 
   const picked = await vscode.window.showQuickPick(items, {
     canPickMany: true,
     title: 'Restore terminals',
-    placeHolder: 'Ticked: open when this window last closed. Older conversations and plain shells are listed unticked',
+    placeHolder: 'Ticked: open in another window now, or open when this window last closed. Older ones are listed unticked',
     matchOnDetail: true,
   });
   if (!picked?.length) {
@@ -1008,6 +1032,7 @@ function iconFor(app: App): string {
 async function offerRestoreOnStartup(folder: string, handed?: Handed): Promise<void> {
   const offered = await offerable(folder, handed);
   const n = offered.filter(wouldTick).length;
+  const elsewhere = offered.filter((t) => !t.closedAt && wouldTick(t)).length;
   const shells = offered.length - n;
   const offer = startupOffer(cfg('promptOnStartup', true), n, !!handed);
   if (offer === 'none') {
@@ -1018,7 +1043,7 @@ async function offerRestoreOnStartup(folder: string, handed?: Handed): Promise<v
     return;
   }
   const pick = await vscode.window.showInformationMessage(
-    `Visual Impression: ${n} agent terminal${n === 1 ? '' : 's'} open when this window last closed` +
+    `Visual Impression: ${n} agent terminal${n === 1 ? '' : 's'} ${elsewhere ? `to bring back (${elsewhere} open in another window now)` : 'open when this window last closed'}` +
       (shells ? ` (and ${shells} more listed unticked).` : '.'),
     'Restore…',
     'Not now',

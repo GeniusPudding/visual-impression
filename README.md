@@ -86,12 +86,17 @@ What makes it work: the tunnel window opens the *same folder on the same
 machine*, so the extension there reads the same history file the desktop
 windows wrote. The routine is
 
-1. Before leaving, close the project's window on the desktop. Its agent
-   terminals are recorded as closed -- only closed ones are offered, so a
-   conversation can never end up running in two places at once.
+1. Leave the desktop as it is. Whether the project's window is still open
+   there or was closed before leaving, its conversations are offered: the
+   ones open in that window right now, and the ones that were open when it
+   closed.
 2. On the laptop, connect, open the folder, and accept `Restore…`. Every
    conversation comes back in its own terminal, resumed by id, running on
    the desktop.
+
+A conversation still open in the desktop's window is then open twice, there
+and in the laptop's window. Use one at a time: both agents write to the same
+conversation.
 
 Verified with a Windows 11 desktop and a macOS laptop (VS Code 1.143,
 November 2026).

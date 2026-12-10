@@ -6,6 +6,21 @@ follows [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.6] - 2026-12-10
+
+### Changed
+
+- Conversations open in another window on the same folder are offered, all of
+  them and ticked, ahead of closed history. Carrying on from a laptop over a
+  tunnel while the desktop's window is still open used to offer only what had
+  been closed there -- days-old conversations -- and none of the ones in use,
+  because a running conversation was never offered. A record counts as open in
+  another window when its shell is in the process table and that window's scan
+  wrote to it within the last few polls; a terminal of a window that was cut
+  off, which is about to reconnect, is still left out. A conversation already
+  in this window is not offered a second time. Restoring one starts a second
+  agent on that conversation here while the first stays open over there.
+
 ## [0.4.5] - 2026-12-04
 
 ### Added
