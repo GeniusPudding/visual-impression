@@ -10,11 +10,12 @@ VS Code already restores the *shell* in a terminal. What it cannot restore is
 the conversation that was running inside it, because only the agent knows that
 and only the window knows which terminal was which.
 
-| Agent | Recognised as | Brought back with |
-|---|---|---|
-| Claude Code | a `claude` process under the terminal's shell | `claude --resume <id>` |
-| Codex | a `codex` process | `codex resume <id>` |
-| Antigravity CLI (Gemini) | an `agy` process | `agy --conversation <id>` |
+| Agent | Detection | Brought back with | Preview (`Restore…` & `Show tracked terminals`) | `/focus` URI | `/handoff` URI | Platforms |
+|---|---|---|---|---|---|---|
+| **Claude Code** (`claude`) | `claude` process + `~/.claude/sessions/<pid>.json` (fallback `--resume <id>`) | `claude --resume <id>` (`--resume` picker if no ID) | Title (`ai-title`), last prompt, last reply | Yes (`<id>`) | Yes (`agent=claude`) | Windows, macOS, Linux, Remote SSH, Tunnel |
+| **Codex CLI** (`codex`) | `codex` process + argv UUID, sticky seat, or `source: vscode` rollout | `codex resume <id>` (`codex resume` picker if no ID) | Thread title (`session_index.jsonl`), last prompt, last reply | Yes (`codex:<id>` or `<id>`) | Yes (`agent=codex`) | Windows, macOS, Linux, Remote SSH, Tunnel |
+| **Antigravity CLI** (`agy`) | `agy` process + `--conversation <id>` or `log/cli-*.log` server PID | `agy --conversation <id>` (`agy -c` if no ID) | Last prompt (`history.jsonl`) and last reply (`transcript.jsonl`); fallback label `Antigravity conversation <short-id>` | Yes (`agy:<id>` or `<id>`) | Yes (`agent=antigravity` or `agent=agy`) | Windows (verified); macOS/Linux (same `~/.gemini/antigravity-cli` layout) |
+| **Plain shells / other CLIs** | Terminal shell PID + shell-integration command line | VS Code revives shell; last command typed (never auto-run) | Last shell command (`$ ...`), listed unticked | Yes (`pid=<pid>` or `name=<name>`) | -- | Windows, macOS, Linux, Remote SSH, Tunnel |
 
 ## Quick start
 
@@ -167,11 +168,11 @@ vscode://geniuspudding.visual-impression/handoff?cwd=C%3A%2Fwork%2Fproj&agent=cl
 | Parameter | |
 |---|---|
 | `cwd` | the folder; required |
-| `agent` | `claude` (default) or `codex` |
+| `agent` | `claude` (default), `codex`, or `antigravity` (`agy` for short) |
 | `task` | a ticket id (`T-…`), exported to the terminal as `ASSISTANT_HUB_TASK` |
 | `project` | a development-line id, exported as `ASSISTANT_HUB_PROJECT` |
-| `session` | a conversation id: with `resume=1` it is resumed (`claude --resume`, `codex resume`); without, Claude Code is started under it (`--session-id`) |
-| `prompt` | one line, up to 500 characters, typed as the first prompt |
+| `session` | a conversation id: with `resume=1` it is resumed (`claude --resume`, `codex resume`, `agy --conversation`); without, Claude Code is started under it (`--session-id`) |
+| `prompt` | one line, up to 500 characters, typed as the first prompt (`agy -i` for Antigravity, which is always started with `--remote-control`) |
 | `title` | the terminal's name |
 
 If this window has that folder open, the terminal opens here. Otherwise the
@@ -187,8 +188,8 @@ With `promptOnStartup` off, nothing is offered either way.
 
 The link cannot run anything else: it carries an agent name, ids that must
 look like ids, and a prompt. The command line is assembled by the extension
-from those, so the worst a bad link can do is start Claude Code or Codex with
-a prompt you can see. The owner's assistant hub uses this for its 接手 button.
+from those, so the worst a bad link can do is start Claude Code, Codex or
+Antigravity with a prompt you can see. The owner's assistant hub uses this for its 接手 button.
 
 #### Terminals another tool opened
 
@@ -353,7 +354,7 @@ kind, and no runtime dependencies.
 | What it reads | Why |
 |---|---|
 | the process table | to tell which terminal is running `claude`, `codex` or `agy`, and with which conversation |
-| `~/.codex/sessions/**`, `~/.claude/projects/**`, `~/.claude/sessions/**`, `~/.gemini/antigravity-cli/{log,conversations,history.jsonl}` | the agent's own transcripts and logs, for the conversation id and the line shown in the picker |
+| `~/.codex/sessions/**`, `~/.claude/projects/**`, `~/.claude/sessions/**`, `~/.gemini/antigravity-cli/{log,conversations,history.jsonl,brain}` | the agent's own transcripts and logs, for the conversation id and the lines shown in the picker and status report |
 | the command you last ran in a plain terminal | so a restored terminal can offer it back |
 
 | What it writes | Where |
@@ -432,12 +433,13 @@ restored plain terminal has its last command typed into it and **not** run
   still be the wrong way round. A terminal opened with `codex resume <id>`,
   which is every one this extension restores, is never guessed.
 - **An Antigravity conversation has no title in the picker.** agy keeps its
-  titles in a SQLite file and the steps as protobuf, and this extension has
-  no runtime dependencies to read either; the row is named
-  `Antigravity conversation 046c6a10` and shows your last prompt. The agy
-  side was verified on Windows (agy 1.4.12); on macOS and Linux it relies on
-  the same `~/.gemini/antigravity-cli` layout and has not been run there.
-  The hand-off link (`/handoff`) starts Claude Code or Codex only.
+  titles in a SQLite file, and this extension has no runtime dependencies to
+  read it; the row is named `Antigravity conversation 046c6a10`, shows your
+  last prompt in the picker, and shows both your last prompt and the model's
+  last reply (from `brain/<id>/.system_generated/logs/transcript.jsonl`) in
+  **Show tracked terminals**. The agy side was verified on Windows (agy 1.4.12);
+  on macOS and Linux it relies on the same `~/.gemini/antigravity-cli` layout
+  and has not been run there.
 - **A conversation is offered once.** Records are keyed by shell pid, so
   every reopen of the window writes the same conversation again under a new
   key. The picker shows the newest of them and hides a conversation that is

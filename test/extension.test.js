@@ -764,9 +764,11 @@ test('a hand-off link names an agent, ids and a prompt, and nothing else gets th
   });
   assert.strictEqual(handoff.parseHandoff('cwd=C%3A%2Fwork').agent, 'claude', 'claude is the default agent');
   assert.strictEqual(handoff.parseHandoff('cwd=C%3A%2Fwork&agent=codex&session=abc12345&resume=1').resume, true);
+  assert.strictEqual(handoff.parseHandoff('cwd=C%3A%2Fwork&agent=antigravity&project=demo').agent, 'antigravity');
+  assert.strictEqual(handoff.parseHandoff('cwd=C%3A%2Fwork&agent=agy&session=abc12345&resume=1').agent, 'antigravity');
   for (const bad of [
     '', 'agent=claude', // no folder
-    'cwd=x&agent=gemini', // not one of the two agents
+    'cwd=x&agent=gemini', // not one of the three agents
     'cwd=x&task=rm%20-rf', 'cwd=x&session=a%20b', // ids that are not ids
     'cwd=x&resume=1', // resume without a conversation
     'cwd=x&prompt=line%0Atwo', // a prompt with a newline
@@ -791,6 +793,8 @@ test('the command typed is one of two programs with validated ids and a quoted p
   assert.strictEqual(typed({ ...req, resume: true }, 'posix'), `claude --resume abc12345-1 'it'\\''s "here"'`);
   assert.strictEqual(typed({ cwd: 'C:/w', agent: 'codex', resume: false }, 'posix'), 'codex');
   assert.strictEqual(typed({ cwd: 'C:/w', agent: 'codex', session: 'abc12345', resume: true, prompt: 'go' }, 'powershell'), "codex resume abc12345 'go'");
+  assert.strictEqual(typed({ cwd: 'C:/w', agent: 'antigravity', resume: false, prompt: 'check' }, 'powershell'), "agy --remote-control -i 'check'");
+  assert.strictEqual(typed({ cwd: 'C:/w', agent: 'antigravity', session: 'abc12345-1', resume: true, prompt: 'go' }, 'posix'), "agy --remote-control --conversation abc12345-1 -i 'go'");
   assert.strictEqual(handoff.shellKindOf('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'), 'powershell');
   assert.strictEqual(handoff.shellKindOf('C:/Program Files/PowerShell/7/pwsh.exe'), 'powershell');
   assert.strictEqual(handoff.shellKindOf('C:\\Windows\\System32\\cmd.exe'), 'cmd');
@@ -1397,6 +1401,26 @@ test('agy: a conversation with only a slash command still shows it', () => {
     const p = getPreview('agy', AGY_A, '');
     assert.strictEqual(p.lastPrompt, null);
     assert.ok(p.when, 'the file time stands in');
+  });
+});
+
+test('agy: reads the last planner reply from brain/<id>/.system_generated/logs/transcript.jsonl', () => {
+  withHome(tempHome(), () => {
+    const root = path.join(os.homedir(), '.gemini', 'antigravity-cli');
+    fs.mkdirSync(path.join(root, 'conversations'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'conversations', `${AGY_A}.db`), 'sqlite');
+    const logDir = path.join(root, 'brain', AGY_A, '.system_generated', 'logs');
+    fs.mkdirSync(logDir, { recursive: true });
+    const line = (o) => JSON.stringify(o) + '\n';
+    fs.writeFileSync(
+      path.join(logDir, 'transcript.jsonl'),
+      line({ step_index: 0, type: 'USER_INPUT', created_at: '2026-11-17T02:00:00Z', content: 'hi' }) +
+        line({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-17T02:01:00Z', content: 'Intro\n<truncated 256 bytes>\nConclusion' }) +
+        line({ step_index: 2, type: 'PLANNER_RESPONSE', created_at: '2026-11-17T02:02:00Z', tool_calls: [{ name: 'read_file' }] }),
+    );
+    const p = getPreview('agy', AGY_A, 'C:/w');
+    assert.strictEqual(p.lastReply, 'Intro … Conclusion');
+    assert.strictEqual(p.when, '2026-11-17T02:01:00Z');
   });
 });
 

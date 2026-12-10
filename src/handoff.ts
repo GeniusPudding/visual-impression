@@ -1,15 +1,15 @@
 // Open an agent for a ticket, on request from outside VS Code.
 //
 // Another program (the owner's assistant hub) asks, through the extension's
-// URI, for a terminal in a given folder that starts Claude Code or Codex --
-// fresh, or resuming a known conversation -- with a first prompt. The URI
-// never carries a command: only an agent name, ids and a prompt, and the
-// command is assembled here from those. So a link can start one of two
-// programs with a prompt the owner will see, and nothing else.
+// URI, for a terminal in a given folder that starts Claude Code, Codex or
+// Antigravity -- fresh, or resuming a known conversation -- with a first
+// prompt. The URI never carries a command: only an agent name, ids and a
+// prompt, and the command is assembled here from those. So a link can start
+// one of three programs with a prompt the owner will see, and nothing else.
 
 import { normalisePath } from './resolve';
 
-export type HandoffAgent = 'claude' | 'codex';
+export type HandoffAgent = 'claude' | 'codex' | 'antigravity';
 export type ShellKind = 'powershell' | 'cmd' | 'posix';
 
 export interface HandoffRequest {
@@ -35,13 +35,14 @@ const PROMPT_MAX = 500;
 export function parseHandoff(query: string): HandoffRequest | null {
   const q = new URLSearchParams(query);
   const cwd = q.get('cwd') ?? '';
-  const agent = q.get('agent') ?? 'claude';
+  const rawAgent = q.get('agent') ?? 'claude';
+  const agent = rawAgent === 'agy' ? 'antigravity' : rawAgent;
   const task = q.get('task') ?? undefined;
   const project = q.get('project') ?? undefined;
   const session = q.get('session') || undefined;
   const prompt = q.get('prompt') ?? undefined;
   const title = q.get('title') ?? undefined;
-  if (!cwd.trim() || (agent !== 'claude' && agent !== 'codex')) {
+  if (!cwd.trim() || (agent !== 'claude' && agent !== 'codex' && agent !== 'antigravity')) {
     return null;
   }
   if ((task !== undefined && !TASK.test(task)) || (session !== undefined && !SESSION.test(session))) {
@@ -137,14 +138,25 @@ export function handoffCommand(req: HandoffRequest, shell: ShellKind, inlineRese
     } else if (req.session) {
       parts.push('--session-id', req.session);
     }
+    if (req.prompt) {
+      parts.push(quoteFor(req.prompt, shell));
+    }
+  } else if (req.agent === 'antigravity') {
+    parts.push('agy', '--remote-control');
+    if (req.resume && req.session) {
+      parts.push('--conversation', req.session);
+    }
+    if (req.prompt) {
+      parts.push('-i', quoteFor(req.prompt, shell));
+    }
   } else {
     parts.push('codex');
     if (req.resume && req.session) {
       parts.push('resume', req.session);
     }
-  }
-  if (req.prompt) {
-    parts.push(quoteFor(req.prompt, shell));
+    if (req.prompt) {
+      parts.push(quoteFor(req.prompt, shell));
+    }
   }
   return parts.join(' ') + (inlineReset ? resetAfter(shell) : '');
 }

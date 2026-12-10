@@ -126,11 +126,39 @@ function findAgyConversation(sessionId: string): string | null {
   return fs.existsSync(file) ? file : null;
 }
 
+const AGY_TAIL_WINDOWS = [512 * 1024, 2 * 1024 * 1024];
+
+function readAgyTranscriptReply(sessionId: string): { lastReply: string | null; when: string | null } {
+  const tx = path.join(agyHome(), 'brain', sessionId, '.system_generated', 'logs', 'transcript.jsonl');
+  let size = 0;
+  try {
+    size = fs.statSync(tx).size;
+  } catch {
+    return { lastReply: null, when: null };
+  }
+  for (const bytes of AGY_TAIL_WINDOWS) {
+    const objs = tail(tx, bytes);
+    for (let i = objs.length - 1; i >= 0; i--) {
+      const o = objs[i];
+      if (o.type !== 'PLANNER_RESPONSE' || typeof o.content !== 'string' || !o.content.trim()) {
+        continue;
+      }
+      const lastReply = o.content.replace(/\r?\n?<truncated \d+ bytes>\r?\n?/g, ' … ').trim();
+      const when = typeof o.created_at === 'string' && o.created_at ? o.created_at : null;
+      return { lastReply, when };
+    }
+    if (bytes >= size) {
+      break;
+    }
+  }
+  return { lastReply: null, when: null };
+}
+
 /**
- * The steps of an agy conversation are protobuf inside SQLite and its title
- * sits in another SQLite file, neither of which is read here. The owner's own
- * prompts are plain: history.jsonl holds one {display, timestamp, workspace,
- * conversationId, type?} per prompt, so the last thing typed is shown.
+ * An agy conversation keeps its title in a SQLite file, which is not read here
+ * (zero native dependencies). The owner's prompts are plain JSONL in
+ * history.jsonl, and the model's replies live as PLANNER_RESPONSE steps in
+ * brain/<id>/.system_generated/logs/transcript.jsonl.
  */
 function agyPreview(sessionId: string): Preview | null {
   const log = findAgyConversation(sessionId);
@@ -150,6 +178,10 @@ function agyPreview(sessionId: string): Preview | null {
     lastPrompt = o.display.trim();
     when = typeof o.timestamp === 'number' ? new Date(o.timestamp).toISOString() : when;
   }
+  const reply = readAgyTranscriptReply(sessionId);
+  if (!when && reply.when) {
+    when = reply.when;
+  }
   if (!when) {
     try {
       when = fs.statSync(log).mtime.toISOString();
@@ -157,7 +189,7 @@ function agyPreview(sessionId: string): Preview | null {
       /* gone between the look and the stat */
     }
   }
-  return { title: null, lastPrompt, lastReply: null, when, log };
+  return { title: null, lastPrompt, lastReply: reply.lastReply, when, log };
 }
 
 // ------------------------------------------------------------------- codex --

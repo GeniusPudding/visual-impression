@@ -6,6 +6,18 @@ follows [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.9] - 2026-12-10
+
+### Added
+
+- The `/handoff` link starts Antigravity too: `agent=antigravity` (or `agy`)
+  types `agy --remote-control`, with `--conversation <id>` when `resume=1`
+  names one and `-i '<prompt>'` for a first prompt. Its terminal is named
+  `Antigravity` unless the link gives a title.
+- **Show tracked terminals** shows an Antigravity conversation's last reply as
+  well as the last prompt, read from the newest `PLANNER_RESPONSE` step in
+  `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`.
+
 ## [0.4.8] - 2026-12-10
 
 ### Changed

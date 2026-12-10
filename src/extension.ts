@@ -327,7 +327,7 @@ function busyOf(handed?: Handed): Set<string> {
 function openHandoffTerminal(req: HandoffRequest): vscode.Terminal {
   const env = handoffEnv(req);
   const term = vscode.window.createTerminal({
-    name: req.title ?? (req.agent === 'claude' ? 'Claude Code' : 'Codex'),
+    name: req.title ?? (req.agent === 'claude' ? 'Claude Code' : req.agent === 'antigravity' ? 'Antigravity' : 'Codex'),
     cwd: req.cwd,
     ...(Object.keys(env).length ? { env } : {}),
   });
