@@ -73,7 +73,7 @@ function startRank(started: string | undefined): bigint | null {
 /**
  * The stored tabs with each persistent process id replaced by the terminal it
  * is, or null when that cannot be settled: a different number of terminals
- * than the file describes (it is stale, or some sit in the editor area), a
+ * than the file describes (it is stale), a
  * shell with no start time, or two shells started in the same instant with
  * no pid to tell them apart.
  */
@@ -99,6 +99,20 @@ export function seatStoredLayout(tabs: readonly (readonly number[])[], terminals
   const keyOf = new Map<number, string>();
   [...ids].sort((a, b) => a - b).forEach((id, i) => keyOf.set(id, ranked[i].key));
   return tabs.map((tab) => tab.map((id) => keyOf.get(id) as string));
+}
+
+/**
+ * Whether a terminal created with these options has a place in the panel, which is all the stored
+ * layout describes. An extension can keep a terminal out of sight (`hideFromUser`), and a terminal
+ * can live in the editor area; counting either made every window with one look stale.
+ */
+export function sitsInPanel(opts: { hideFromUser?: boolean; location?: unknown } | undefined): boolean {
+  if (opts?.hideFromUser) {
+    return false;
+  }
+  const at = opts?.location;
+  // TerminalLocation.Editor is 2; an object with a view column is an editor placement too.
+  return !(at === 2 || (typeof at === 'object' && at !== null && 'viewColumn' in at));
 }
 
 /** Whether a file written at `writtenMs` already holds a terminal change made at `changedMs`. */

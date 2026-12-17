@@ -41,7 +41,7 @@ import {
   withoutArrangement,
 } from './store';
 import { PaneProbe, autoReadVerdict, probeGroups, sameTerminals } from './layout';
-import { isSettled, parseStoredLayout, readStoredLayout, seatStoredLayout, stateDbBeside } from './stored';
+import { isSettled, parseStoredLayout, readStoredLayout, seatStoredLayout, sitsInPanel, stateDbBeside } from './stored';
 import {
   HandoffRequest,
   PENDING_HANDOFF_KEY,
@@ -528,7 +528,10 @@ async function scan(folder: string): Promise<void> {
     }
     const procs = await listProcesses();
     const rollouts = listRollouts();
-    const storedTabs = snapshot.length === terminals.length ? storedLayoutNow(snapshot) : null;
+    const storedTabs =
+      snapshot.length === terminals.length
+        ? storedLayoutNow(snapshot.filter((s) => sitsInPanel(s.term.creationOptions as vscode.TerminalOptions)))
+        : null;
 
     // Synchronous read-modify-write commit.
     const ix = readIndex(folder);

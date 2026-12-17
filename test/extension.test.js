@@ -1960,6 +1960,16 @@ test('stored layout: no seating when the file cannot be matched to the terminals
   assert.strictEqual(stored.seatStoredLayout([], []), null);
 });
 
+test('sitsInPanel: hidden and editor-area terminals are outside what the stored layout describes', () => {
+  assert.strictEqual(stored.sitsInPanel(undefined), true);
+  assert.strictEqual(stored.sitsInPanel({ name: 'agy' }), true);
+  assert.strictEqual(stored.sitsInPanel({ location: 1 }), true);
+  assert.strictEqual(stored.sitsInPanel({ location: { parentTerminal: {} } }), true);
+  assert.strictEqual(stored.sitsInPanel({ hideFromUser: true }), false);
+  assert.strictEqual(stored.sitsInPanel({ location: 2 }), false);
+  assert.strictEqual(stored.sitsInPanel({ location: { viewColumn: 1 } }), false);
+});
+
 test('stored layout: a file written before the last terminal change is not trusted', () => {
   assert.strictEqual(stored.isSettled(10_000, 9_000), false);
   assert.strictEqual(stored.isSettled(9_000 + stored.SETTLE_MS, 9_000), true);

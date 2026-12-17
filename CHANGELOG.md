@@ -6,6 +6,16 @@ follows [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.13] - 2026-12-17
+
+### Fixed
+
+- The arrangement VS Code stores is read again in a window that also has a
+  terminal outside the panel. A terminal an extension keeps hidden, or one in
+  the editor area, is not in the stored layout, so the count never matched
+  and every scan skipped the reading. Such terminals are now left out of the
+  matching.
+
 ## [0.4.12] - 2026-12-17
 
 ### Fixed
