@@ -41,7 +41,15 @@ import {
   withoutArrangement,
 } from './store';
 import { PaneProbe, autoReadVerdict, probeGroups, sameTerminals } from './layout';
-import { isSettled, parseStoredLayout, readStoredLayout, seatStoredLayout, sitsInPanel, stateDbBeside } from './stored';
+import {
+  isSettled,
+  parseStoredBackground,
+  parseStoredLayout,
+  readStoredLayout,
+  seatWithMemory,
+  stateDbBeside,
+  type SeatMemory,
+} from './stored';
 import {
   HandoffRequest,
   PENDING_HANDOFF_KEY,
@@ -117,6 +125,7 @@ export function activate(context: vscode.ExtensionContext): void {
   setStateDir(cfg('stateDirectory', ''));
   migrateLegacyIndex(folder);
   stateDb = context.storageUri && !vscode.env.remoteName ? stateDbBeside(context.storageUri.fsPath) : undefined;
+  seatMemory = context.workspaceState;
   // Before anything here writes to the index: when the window before this one went away.
   previousEnd = lastActivity(readIndex(folder));
   context.subscriptions.push(
@@ -528,10 +537,19 @@ async function scan(folder: string): Promise<void> {
     }
     const procs = await listProcesses();
     const rollouts = listRollouts();
-    const storedTabs =
-      snapshot.length === terminals.length
-        ? storedLayoutNow(snapshot.filter((s) => sitsInPanel(s.term.creationOptions as vscode.TerminalOptions)))
-        : null;
+    const storedTabs = snapshot.length === terminals.length ? storedLayoutNow(snapshot) : null;
+    noteStoredReading(
+      storedTabs
+        ? `read ${JSON.stringify(storedTabs.map((t) => t.length))}`
+        : `skipped (${storedSkip}); terminals: ${snapshot
+            .map((s) => {
+              const o = s.term.creationOptions as vscode.TerminalOptions & { pty?: unknown };
+              return `${s.term.name}#${s.pid}${o?.hideFromUser ? ' hidden' : ''}${o?.pty ? ' pty' : ''}${
+                o?.location === undefined ? '' : ` at ${typeof o.location === 'object' ? Object.keys(o.location).join('+') : o.location}`
+              }${s.started ? '' : ' no-start'}`;
+            })
+            .join(', ')}${snapshot.length === terminals.length ? '' : `; ${terminals.length - snapshot.length} with no pid`}`,
+    );
 
     // Synchronous read-modify-write commit.
     const ix = readIndex(folder);
@@ -658,14 +676,42 @@ async function scan(folder: string): Promise<void> {
  */
 function storedLayoutNow(open: readonly { key: string; started: string | undefined; pid: number }[]): string[][] | null {
   if (!stateDb || cfg<string>('rememberLayout', 'manual') === 'off') {
+    storedSkip = stateDb ? 'rememberLayout is off' : 'no state file for this window';
     return null;
   }
   const stored = readStoredLayout(stateDb);
-  if (!stored || !isSettled(stored.writtenMs, terminalsChangedAt)) {
+  if (!stored) {
+    storedSkip = 'state file unreadable or without a layout';
+    return null;
+  }
+  if (!isSettled(stored.writtenMs, terminalsChangedAt)) {
+    storedSkip = 'state file older than the last terminal change';
     return null;
   }
   const tabs = parseStoredLayout(stored.raw);
-  return tabs && seatStoredLayout(tabs, open);
+  const seated = tabs && seatWithMemory(tabs, open, seatMemory?.get<SeatMemory>(SEAT_MEMORY), parseStoredBackground(stored.raw));
+  storedSkip = seated ? '' : `stored ${JSON.stringify(tabs)} does not seat ${open.length} terminals`;
+  if (seated && JSON.stringify(seated.memory) !== JSON.stringify(seatMemory?.get<SeatMemory>(SEAT_MEMORY))) {
+    void seatMemory?.update(SEAT_MEMORY, seated.memory);
+  }
+  return seated ? seated.tabs : null;
+}
+
+const SEAT_MEMORY = 'storedSeats';
+let seatMemory: vscode.Memento | undefined;
+
+let storedSkip = 'not every terminal has a pid yet';
+let storedNote = '';
+let diag: vscode.OutputChannel | undefined;
+
+/** One line in the "Visual Impression" output whenever the outcome of the stored-layout reading changes. */
+function noteStoredReading(note: string): void {
+  if (note === storedNote) {
+    return;
+  }
+  storedNote = note;
+  diag ??= vscode.window.createOutputChannel('Visual Impression');
+  diag.appendLine(`${new Date().toISOString()} stored layout: ${note}`);
 }
 
 /**

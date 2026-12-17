@@ -71,48 +71,108 @@ function startRank(started: string | undefined): bigint | null {
 }
 
 /**
- * The stored tabs with each persistent process id replaced by the terminal it
- * is, or null when that cannot be settled: a different number of terminals
- * than the file describes (it is stale), a
- * shell with no start time, or two shells started in the same instant with
- * no pid to tell them apart.
+ * What earlier readings settled, kept across scans and reloads: which shell each persistent process
+ * id is, and which shells were seen to be outside the stored layout. Shells are named by `pid@start`.
  */
-export function seatStoredLayout(tabs: readonly (readonly number[])[], terminals: readonly Seat[]): string[][] | null {
-  const ids = tabs.flat();
-  if (!ids.length || ids.length !== terminals.length || new Set(ids).size !== ids.length) {
-    return null;
+export interface SeatMemory {
+  known: Record<string, string>;
+  outside: string[];
+}
+
+export interface Seating {
+  tabs: string[][];
+  memory: SeatMemory;
+}
+
+function identityOf(t: Seat): string {
+  return `${t.pid ?? ''}@${t.started ?? ''}`;
+}
+
+/** The background ids of a stored `layoutInfo` value: terminals it keeps but shows in no tab. */
+export function parseStoredBackground(raw: string): number[] {
+  try {
+    const bg = (JSON.parse(raw) as { background?: unknown } | null)?.background;
+    return Array.isArray(bg) ? bg.filter((id): id is number => typeof id === 'number' && Number.isInteger(id)) : [];
+  } catch {
+    return [];
   }
-  const ranked: { key: string; at: bigint; pid: number }[] = [];
-  for (const t of terminals) {
-    const at = startRank(t.started);
-    if (at === null) {
-      return null;
-    }
-    ranked.push({ key: t.key, at, pid: t.pid ?? -1 });
-  }
-  ranked.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : a.pid - b.pid));
-  for (let i = 1; i < ranked.length; i++) {
-    if (ranked[i].at === ranked[i - 1].at && (ranked[i].pid < 0 || ranked[i].pid === ranked[i - 1].pid)) {
-      return null;
-    }
-  }
-  const keyOf = new Map<number, string>();
-  [...ids].sort((a, b) => a - b).forEach((id, i) => keyOf.set(id, ranked[i].key));
-  return tabs.map((tab) => tab.map((id) => keyOf.get(id) as string));
 }
 
 /**
- * Whether a terminal created with these options has a place in the panel, which is all the stored
- * layout describes. An extension can keep a terminal out of sight (`hideFromUser`), and a terminal
- * can live in the editor area; counting either made every window with one look stale.
+ * The stored tabs with each persistent process id replaced by the terminal it is, or null when that
+ * cannot be settled.
+ *
+ * An id settled before stays with its shell while that shell lives, so only the ids that are new
+ * since then are matched, by rank, to the terminals that are new since then. That matters because
+ * the file does not list every terminal: one in the editor area, or one an extension keeps in the
+ * background, is in the window and not in the file, and counting it made the whole reading fail. A
+ * terminal still unmatched when every id has its shell is remembered as outside the layout and
+ * left out of later matching, unless the counts only work with it in.
+ *
+ * Null: an id listed twice, more or fewer new terminals than new ids, a new shell with no start
+ * time, or two new shells started in the same instant with no pid to tell them apart.
  */
-export function sitsInPanel(opts: { hideFromUser?: boolean; location?: unknown } | undefined): boolean {
-  if (opts?.hideFromUser) {
-    return false;
+export function seatWithMemory(
+  tabs: readonly (readonly number[])[],
+  terminals: readonly Seat[],
+  memory?: SeatMemory,
+  background: readonly number[] = [],
+): Seating | null {
+  const shown = tabs.flat();
+  const ids = [...shown, ...background];
+  if (!shown.length || new Set(ids).size !== ids.length) {
+    return null;
   }
-  const at = opts?.location;
-  // TerminalLocation.Editor is 2; an object with a view column is an editor placement too.
-  return !(at === 2 || (typeof at === 'object' && at !== null && 'viewColumn' in at));
+  const live = new Map(terminals.map((t) => [identityOf(t), t]));
+  const seatOf = new Map<number, Seat>();
+  const taken = new Set<Seat>();
+  for (const id of ids) {
+    const t = live.get(memory?.known[String(id)] ?? '');
+    if (t && t.started && !taken.has(t)) {
+      seatOf.set(id, t);
+      taken.add(t);
+    }
+  }
+  const newIds = ids.filter((id) => !seatOf.has(id)).sort((a, b) => a - b);
+  const rest = terminals.filter((t) => !taken.has(t));
+  const wasOutside = new Set(memory?.outside ?? []);
+  let outside = rest;
+  if (newIds.length) {
+    const fresh = rest.filter((t) => !wasOutside.has(identityOf(t)));
+    const candidates = fresh.length === newIds.length ? fresh : rest;
+    if (candidates.length !== newIds.length) {
+      return null;
+    }
+    const ranked: { seat: Seat; at: bigint; pid: number }[] = [];
+    for (const t of candidates) {
+      const at = startRank(t.started);
+      if (at === null) {
+        return null;
+      }
+      ranked.push({ seat: t, at, pid: t.pid ?? -1 });
+    }
+    ranked.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : a.pid - b.pid));
+    for (let i = 1; i < ranked.length; i++) {
+      if (ranked[i].at === ranked[i - 1].at && (ranked[i].pid < 0 || ranked[i].pid === ranked[i - 1].pid)) {
+        return null;
+      }
+    }
+    newIds.forEach((id, i) => seatOf.set(id, ranked[i].seat));
+    outside = rest.filter((t) => !candidates.includes(t));
+  }
+  const known: Record<string, string> = {};
+  for (const [id, t] of seatOf) {
+    known[String(id)] = identityOf(t);
+  }
+  return {
+    tabs: tabs.map((tab) => tab.map((id) => (seatOf.get(id) as Seat).key)),
+    memory: { known, outside: outside.map(identityOf).sort() },
+  };
+}
+
+/** `seatWithMemory` with nothing remembered: every terminal of the window must be in the file. */
+export function seatStoredLayout(tabs: readonly (readonly number[])[], terminals: readonly Seat[]): string[][] | null {
+  return seatWithMemory(tabs, terminals)?.tabs ?? null;
 }
 
 /** Whether a file written at `writtenMs` already holds a terminal change made at `changedMs`. */

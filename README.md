@@ -341,8 +341,8 @@ only when you ask**:
   second, as macOS reports them, are ordered by pid). VS Code writes that file
   when idle, so it can trail the screen by a few minutes; a reading older
   than the last terminal to open or close is ignored. It needs a VS Code
-  whose Node has built-in SQLite (22.5 or later), leaves out terminals that
-  are hidden or sit in the editor area, and does not exist for remote windows -- those rely
+  whose Node has built-in SQLite (22.5 or later), sets aside terminals the file
+  does not list (editor area, background) once the others are known, and does not exist for remote windows -- those rely
   on the walk below. Checked against real state files on Windows; macOS and Linux are
   covered by fixture tests only.
 - **Visual Impression: Remember the terminal layout** walks the panes now and

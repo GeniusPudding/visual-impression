@@ -1960,14 +1960,47 @@ test('stored layout: no seating when the file cannot be matched to the terminals
   assert.strictEqual(stored.seatStoredLayout([], []), null);
 });
 
-test('sitsInPanel: hidden and editor-area terminals are outside what the stored layout describes', () => {
-  assert.strictEqual(stored.sitsInPanel(undefined), true);
-  assert.strictEqual(stored.sitsInPanel({ name: 'agy' }), true);
-  assert.strictEqual(stored.sitsInPanel({ location: 1 }), true);
-  assert.strictEqual(stored.sitsInPanel({ location: { parentTerminal: {} } }), true);
-  assert.strictEqual(stored.sitsInPanel({ hideFromUser: true }), false);
-  assert.strictEqual(stored.sitsInPanel({ location: 2 }), false);
-  assert.strictEqual(stored.sitsInPanel({ location: { viewColumn: 1 } }), false);
+test('stored layout: a terminal the file does not list no longer fails the reading once the rest is known', () => {
+  const seat = (key, started, pid) => ({ key, started, pid });
+  const five = [seat('zet', '100', 1), seat('agyA', '200', 2), seat('codex', '300', 3), seat('agyB', '400', 4), seat('jhu', '500', 5)];
+  const tabs = [[5, 13], [7, 12], [11]];
+  const first = stored.seatWithMemory(tabs, five);
+  assert.deepStrictEqual(first.tabs, [['zet', 'jhu'], ['agyA', 'agyB'], ['codex']]);
+  assert.deepStrictEqual(first.memory.outside, []);
+
+  // after a reload an extension opens a terminal the file never lists: nothing remembered -> refused, as before
+  const six = [...five, seat('extra', '600', 6)];
+  assert.strictEqual(stored.seatWithMemory(tabs, six), null);
+  assert.strictEqual(stored.seatStoredLayout(tabs, six), null);
+  // with the earlier seating remembered, the ids keep their shells and the extra one is set aside
+  const second = stored.seatWithMemory(tabs, six, first.memory);
+  assert.deepStrictEqual(second.tabs, first.tabs);
+  assert.deepStrictEqual(second.memory.outside, ['6@600']);
+
+  // the panes are dragged: same ids, new places
+  assert.deepStrictEqual(stored.seatWithMemory([[11], [12, 7], [13, 5]], six, second.memory).tabs, [['codex'], ['agyB', 'agyA'], ['jhu', 'zet']]);
+  // a new terminal is split in: one new id, one terminal that is neither known nor outside
+  const seven = [...six, seat('new', '700', 7)];
+  const third = stored.seatWithMemory([[5, 13, 20], [7, 12], [11]], seven, second.memory);
+  assert.deepStrictEqual(third.tabs, [['zet', 'jhu', 'new'], ['agyA', 'agyB'], ['codex']]);
+  assert.deepStrictEqual(third.memory.outside, ['6@600']);
+  // the one set aside is shown after all: it is the only terminal left for the new id
+  const fourth = stored.seatWithMemory([[5, 13], [7, 12], [11], [21]], six, second.memory);
+  assert.deepStrictEqual(fourth.tabs[3], ['extra']);
+  assert.deepStrictEqual(fourth.memory.outside, []);
+});
+
+test('stored layout: what was remembered of dead shells is not trusted', () => {
+  const seat = (key, started, pid) => ({ key, started, pid });
+  // VS Code restarted: ids count from 1 again and the remembered shells are gone
+  const memory = { known: { 1: '9@50', 2: '8@60' }, outside: ['7@70'] };
+  const got = stored.seatWithMemory([[2], [1]], [seat('a', '100', 1), seat('b', '200', 2)], memory);
+  assert.deepStrictEqual(got.tabs, [['b'], ['a']]);
+  assert.deepStrictEqual(got.memory, { known: { 1: '1@100', 2: '2@200' }, outside: [] });
+  // a background id the file does list takes a rank like any other
+  assert.deepStrictEqual(stored.seatWithMemory([[3], [1]], [seat('a', '100', 1), seat('bg', '150', 9), seat('c', '200', 2)], undefined, [2]).tabs, [['c'], ['a']]);
+  assert.deepStrictEqual(stored.parseStoredBackground('{"tabs":[],"background":[4,"x",6]}'), [4, 6]);
+  assert.deepStrictEqual(stored.parseStoredBackground('nope'), []);
 });
 
 test('stored layout: a file written before the last terminal change is not trusted', () => {

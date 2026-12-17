@@ -6,6 +6,26 @@ follows [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.14] - 2026-12-17
+
+### Fixed
+
+- The arrangement VS Code stores is read again in a window that has a
+  terminal the stored layout does not list (one in the editor area, or one an
+  extension keeps in the background). 0.4.13 left out terminals created
+  hidden, which was wrong twice: the terminals this extension restores are
+  created that way too, so a restored window never matched, and the extra
+  terminal seen after a reload was not one of them. The reading now remembers
+  which shell each stored id is and matches only what is new since the last
+  reading; a terminal left over when every id has its shell is set aside. A
+  window whose very first reading already has such a terminal still needs
+  **Remember the terminal layout** once.
+
+### Added
+
+- The **Visual Impression** output channel says, whenever it changes, whether
+  the stored arrangement was read or why it was skipped.
+
 ## [0.4.13] - 2026-12-17
 
 ### Fixed
