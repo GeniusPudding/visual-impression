@@ -1774,3 +1774,83 @@ test('restorable: a conversation already in this window is not offered again fro
     [],
   );
 });
+
+test('unannounced: a conversation in another window is announced once, however its shell changes', () => {
+  const rows = [
+    { key: '20', app: 'agy', session: 'agyA', closedAt: null },
+    { key: '21', app: 'claude', session: 'cl1', closedAt: null },
+    { key: '22', app: 'claude', session: null, closedAt: null },
+    { key: '1', app: 'claude', session: 'old1', closedAt: '2026-12-01T10:00:00.000Z' },
+  ];
+  assert.deepStrictEqual(store.unannounced(rows, new Set()).map((t) => t.key), ['20', '21', '22'], 'closed history is not news');
+  const told = new Set(['s:agyA', '22']);
+  assert.deepStrictEqual(store.unannounced(rows, told).map((t) => t.key), ['21']);
+  // the same conversation under a new pid is the one already announced
+  assert.deepStrictEqual(store.unannounced([{ key: '30', app: 'agy', session: 'agyA', closedAt: null }], told), []);
+});
+
+test('withoutArrangement: the chosen conversations no remembered tab mentions', () => {
+  const chosen = [
+    { key: '20', session: 'a' },
+    { key: '21', session: 'b' },
+    { key: '22', session: null },
+  ];
+  assert.deepStrictEqual(store.withoutArrangement(chosen, []).map((t) => t.key), ['20', '21', '22']);
+  assert.deepStrictEqual(store.withoutArrangement(chosen, [['s:a', '22'], ['s:zz']]).map((t) => t.key), ['21']);
+  assert.deepStrictEqual(store.withoutArrangement(chosen, [['s:a', 's:b'], ['22']]), []);
+});
+
+test('REGRESSION -- adoptAgent: another agent in the same terminal does not inherit the conversation id', () => {
+  const rec = { app: 'claude', session: '1bcc1cbc', title: 'report hub', resumeFailedAt: null };
+  store.adoptAgent(rec, 'shell'); // claude has quit: still worth restoring as claude
+  assert.deepStrictEqual([rec.app, rec.session], ['claude', '1bcc1cbc']);
+  store.adoptAgent(rec, 'claude');
+  assert.strictEqual(rec.session, '1bcc1cbc');
+  store.adoptAgent(rec, 'codex'); // `codex resume 1bcc1cbc` is what this used to lead to
+  assert.deepStrictEqual(rec, { app: 'codex', session: null, title: null, resumeFailedAt: null });
+  const fresh = { app: 'shell', session: null, title: null };
+  store.adoptAgent(fresh, 'agy');
+  assert.strictEqual(fresh.app, 'agy');
+});
+
+test('REGRESSION -- a Claude left behind by a dead window does not hide the conversation it was resumed from', () => {
+  const oct = Date.parse('2026-10-21T06:00:13.000Z');
+  const ix = {
+    terminals: [
+      // open in the window yesterday, under a newer Claude than the leftover
+      { key: '9', app: 'claude', session: 'b6e2', agentPid: 1862500, openedAt: '2026-12-15T15:30:00.000Z', closedAt: '2026-12-15T21:34:00.000Z' },
+      { key: '8', app: 'claude', session: 'own', agentPid: 700, openedAt: '2026-12-15T15:30:00.000Z', closedAt: '2026-12-15T21:34:00.000Z' },
+    ],
+  };
+  assert.strictEqual(store.resumedSince(ix, 'b6e2', 553562, oct), true, 'a process from October, and a terminal on it since');
+  // the terminal's own agent, still running: that is the conversation in use
+  assert.strictEqual(store.resumedSince(ix, 'own', 700, oct), false);
+  // started after the last terminal held it -- outside VS Code, or a hand-off
+  assert.strictEqual(store.resumedSince(ix, 'b6e2', 42, Date.parse('2026-12-16T00:00:00.000Z')), false);
+  assert.strictEqual(store.resumedSince(ix, 'b6e2', 42, undefined), false);
+  assert.strictEqual(store.resumedSince(ix, 'never-recorded', 42, oct), false);
+
+  const resolve = require(path.join(OUT, 'resolve.js'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vi-left-'));
+  fs.writeFileSync(path.join(dir, '553562.json'), JSON.stringify({ sessionId: 'b6e2', startedAt: oct }));
+  const procs = [{ pid: 553562, ppid: 1, name: 'claude', commandLine: 'claude --resume b6e2' }];
+  assert.deepStrictEqual([...resolve.liveClaudeSessions(procs, dir)], ['b6e2']);
+  const left = (s, pid, at) => store.resumedSince(ix, s, pid, at);
+  assert.deepStrictEqual([...resolve.liveClaudeSessions(procs, dir, left)], []);
+});
+
+test('REGRESSION -- a restore does not write down its own arrangement of what another window has open', () => {
+  const plan = [{ kind: 'tab' }, { kind: 'split', parent: 0 }, { kind: 'tab' }, { kind: 'split', parent: 2 }];
+  const tokens = ['s:codex', 's:agyA', 's:agyB', 's:old'];
+  const closed = '2026-12-16T03:00:00.000Z';
+  // the first three are open on the desktop; only the last had been closed
+  const recs = [{ closedAt: null }, { closedAt: null }, { closedAt: null }, { closedAt: closed }];
+  const built = store.layoutOfPlan(store.ownArrangement(tokens, recs), plan);
+  assert.deepStrictEqual(built, [['s:old']]);
+  const desktop = [['s:agyA', 's:agyB'], ['s:codex']];
+  const known = new Set(tokens);
+  assert.deepStrictEqual(store.mergeLayout(built, desktop, known), [['s:old'], ['s:agyA', 's:agyB'], ['s:codex']]);
+  // a window reopened with everything closed records what it built, as before
+  const all = recs.map(() => ({ closedAt: closed }));
+  assert.deepStrictEqual(store.layoutOfPlan(store.ownArrangement(tokens, all), plan), [['s:codex', 's:agyA'], ['s:agyB', 's:old']]);
+});

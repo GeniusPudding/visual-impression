@@ -425,6 +425,70 @@ export function splitOffer(rows: TerminalRecord[]): { shown: TerminalRecord[]; o
   return open.length ? { shown: open, older: rows.filter((t) => t.closedAt) } : { shown: rows, older: [] };
 }
 
+/**
+ * Whether a conversation was picked up again in a terminal after the Claude process `pid` started
+ * on it, by a different process. That process is then a leftover, not where the conversation is
+ * being used: a remote server that dies does not always take its terminals' agents with it, and
+ * one can sit on a workstation for weeks. Counting it as "running right now" hid the conversation
+ * from every restore from then on, though it had been open in the window the day before.
+ * A Claude started after the last terminal that held the conversation (outside VS Code, or by a
+ * hand-off) is not a leftover, and still keeps the conversation off the list.
+ */
+export function resumedSince(
+  ix: WorkspaceIndex,
+  session: string,
+  pid: number,
+  startedAt: number | undefined,
+): boolean {
+  if (typeof startedAt !== 'number') {
+    return false;
+  }
+  return ix.terminals.some(
+    (t) => t.session === session && t.agentPid != null && t.agentPid !== pid && Date.parse(t.openedAt) > startedAt,
+  );
+}
+
+/**
+ * A terminal's record takes on the agent now running in it. A conversation id belongs to the agent
+ * that wrote it: when Claude is quit and Codex typed into the same terminal, Claude's id must not
+ * stay behind under Codex's name. It did, and then looked like the conversation that codex "was
+ * recorded with", so it was never replaced and the restore typed `codex resume <a Claude id>`.
+ * A plain shell changes nothing: an agent that has exited is still what the terminal is worth
+ * restoring.
+ */
+export function adoptAgent(rec: Pick<TerminalRecord, 'app' | 'session' | 'title' | 'resumeFailedAt'>, app: App): void {
+  if (app === 'shell') {
+    return;
+  }
+  if (rec.app !== 'shell' && rec.app !== app) {
+    rec.session = null;
+    rec.title = null;
+    rec.resumeFailedAt = null;
+  }
+  rec.app = app;
+}
+
+/**
+ * The conversations another window has open that this window has not been told about yet.
+ * `told` holds layout tokens, so a conversation announced once stays announced when its shell is
+ * restarted under a new pid.
+ */
+export function unannounced(rows: readonly TerminalRecord[], told: ReadonlySet<string>): TerminalRecord[] {
+  return rows.filter((t) => !t.closedAt && !told.has(layoutToken(t)));
+}
+
+/**
+ * The chosen conversations no remembered tab mentions. A restore places those by the
+ * `restoreTerminalsPerTab` setting, which is a guess at the arrangement and not a memory of it.
+ */
+export function withoutArrangement<T extends Pick<TerminalRecord, 'key' | 'session'>>(
+  chosen: readonly T[],
+  tabs: readonly (readonly string[])[],
+): T[] {
+  const placed = new Set(tabs.flat());
+  return chosen.filter((t) => !placed.has(layoutToken(t)));
+}
+
 /** Note on every record of a conversation that the agent refused to resume it. Returns whether any changed. */
 export function markResumeFailed(ix: WorkspaceIndex, session: string, at: string): boolean {
   let touched = false;
@@ -720,6 +784,19 @@ export function layoutOfPlan(
     }
   });
   return tabs.filter((t) => t.length);
+}
+
+/**
+ * The tokens of a restore's plan that may be written down as the arrangement: not those of a
+ * conversation another window still has open. That window is where its arrangement is decided,
+ * and a restore here placed it by a guess or by an older reading; writing the guess back replaced
+ * what was remembered of the other window, and the next restore copied the guess.
+ */
+export function ownArrangement(
+  tokens: readonly (string | undefined)[],
+  recs: readonly Pick<TerminalRecord, 'closedAt'>[],
+): (string | undefined)[] {
+  return tokens.map((t, i) => (recs[i]?.closedAt ? t : undefined));
 }
 
 /**

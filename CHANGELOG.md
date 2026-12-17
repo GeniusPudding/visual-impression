@@ -6,6 +6,43 @@ follows [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.10] - 2026-12-12
+
+### Fixed
+
+- Restoring conversations that another window still has open no longer
+  writes this window's arrangement of them into the index. A project keeps
+  one arrangement, and the copy built over a tunnel replaced what was
+  remembered of the desktop's window, so every later restore reproduced the
+  copy instead: two Antigravity panes side by side came back as Codex beside
+  Antigravity. The arrangement of conversations that were closed is still
+  written down as before.
+- A Claude process left behind by a dead remote server no longer hides its
+  conversation from the restore. Such a process can outlive its window by
+  weeks, and it counted as the conversation "running right now", so the
+  conversation was left out of every offer although it had been open in the
+  window the day before. A process is now set aside when the conversation
+  was opened in a terminal after that process started, by another one.
+- A terminal where one agent was quit and another started kept the first
+  agent's conversation id under the second one's name, for good. Quitting
+  Claude and typing `codex` in the same terminal left a record that restored
+  as `codex resume <the Claude conversation's id>`, which Codex refuses with
+  `No saved session found`. The id is now dropped when the agent changes, and
+  the new agent's own conversation is recorded once it has one.
+
+### Added
+
+- A window that stays open now says when another window starts a conversation
+  on the same folder. The restore offer was made once, at startup, so a
+  conversation started over a tunnel waited behind a number in the status bar
+  when its owner sat back down at the machine itself. Each one is announced
+  once, when the window is in front and in use, with `Restore…` leading to the
+  usual picker. `promptOnStartup` off silences it too.
+- A restore that had no remembered arrangement for two or more of the chosen
+  conversations says so, and names the command that reads it. They were
+  grouped by `restoreTerminalsPerTab` without a word, which looked like the
+  arrangement having been remembered wrongly.
+
 ## [0.4.9] - 2026-12-10
 
 ### Added

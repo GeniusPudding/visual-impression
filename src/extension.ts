@@ -34,6 +34,11 @@ import {
   markResumeFailed,
   lastActivity,
   openAtLastClose,
+  unannounced,
+  adoptAgent,
+  ownArrangement,
+  resumedSince,
+  withoutArrangement,
 } from './store';
 import { PaneProbe, autoReadVerdict, probeGroups, sameTerminals } from './layout';
 import {
@@ -133,6 +138,10 @@ export function activate(context: vscode.ExtensionContext): void {
     // A focus request that landed in another window is taken by the one that
     // holds the terminal, when it is brought forward.
     vscode.window.onDidChangeWindowState((st) => st.focused && void takePendingFocus(context, folder)),
+    // Someone is back at this window: look now for conversations another window opened meanwhile,
+    // rather than at the next poll. The event fires for `active` as well as `focused`, which is
+    // what catches a window that stayed in front of an empty chair.
+    vscode.window.onDidChangeWindowState((st) => st.focused && st.active !== false && scheduleScan(folder, 500)),
     vscode.window.onDidOpenTerminal(() => scheduleScan(folder, 2500)),
     vscode.window.onDidCloseTerminal((t) => onClosed(folder, t)),
     vscode.window.onDidChangeActiveTerminal(() => scheduleScan(folder, 1500)),
@@ -318,6 +327,11 @@ function takePendingHandoff(context: vscode.ExtensionContext, folder: string): H
   }
   void context.globalState.update(PENDING_HANDOFF_KEY, undefined);
   return { session: req.session, term: openHandoffTerminal(req) };
+}
+
+/** The Claude conversations in use on this machine right now, leftovers of dead windows aside. */
+function claudesIn(ix: WorkspaceIndex, procs: Proc[]): Set<string> {
+  return liveClaudeSessions(procs, undefined, (session, pid, startedAt) => resumedSince(ix, session, pid, startedAt));
 }
 
 function busyOf(handed?: Handed): Set<string> {
@@ -525,7 +539,11 @@ async function scan(folder: string): Promise<void> {
           key: x.key,
           cwd: x.cwd,
           explicit: x.r.explicit ? x.r.session : null,
-          sticky: x.rec?.session && x.rec.agentPid != null && x.rec.agentPid === x.r.agentPid ? x.rec.session : null,
+          // Only a codex record's id: a terminal that ran another agent before still carries that one's.
+          sticky:
+            x.rec?.app === 'codex' && x.rec.session && x.rec.agentPid != null && x.rec.agentPid === x.r.agentPid
+              ? x.rec.session
+              : null,
         })),
       rollouts,
     );
@@ -567,12 +585,7 @@ async function scan(folder: string): Promise<void> {
       rec.lastSeen = now;
       rec.closedAt = null;
       delete rec.closedByUser;
-      // Never downgrade: an agent that has exited leaves a terminal reading as
-      // a plain shell, but the conversation it ran is still what this terminal
-      // is worth restoring.
-      if (r.app !== 'shell') {
-        rec.app = r.app;
-      }
+      adoptAgent(rec, r.app);
       if (r.session) {
         rec.session = r.session;
         rec.resumeFailedAt = null; // it is running: whatever refused it before no longer does
@@ -664,8 +677,11 @@ function showCount(ix: WorkspaceIndex, openKeys: ReadonlySet<string>, procs: Pro
   if (!status) {
     return;
   }
-  const offered = restorable(ix, openKeys, liveClaudeSessions(procs), shellAliveIn(procs), openElsewhereIn(procs));
-  const n = splitOffer(offered).shown.filter(wouldTick).length;
+  const shown = splitOffer(
+    restorable(ix, openKeys, claudesIn(ix, procs), shellAliveIn(procs), openElsewhereIn(procs)),
+  ).shown;
+  void announceElsewhere(ix.folder, shown);
+  const n = shown.filter(wouldTick).length;
   if (!n) {
     status.hide();
     return;
@@ -673,6 +689,48 @@ function showCount(ix: WorkspaceIndex, openKeys: ReadonlySet<string>, procs: Pro
   status.text = `$(history) ${n}`;
   status.tooltip = `Visual Impression: ${n} conversation${n === 1 ? '' : 's'} can be brought back. Click to pick.`;
   status.show();
+}
+
+/** Layout tokens of the conversations in other windows this window has already put in front of the user. */
+const toldElsewhere = new Set<string>();
+/** Until the startup offer has looked, everything open elsewhere is its to announce. */
+let startupLooked = false;
+
+function noteTold(rows: readonly TerminalRecord[]): void {
+  for (const t of rows) {
+    if (!t.closedAt) {
+      toldElsewhere.add(layoutToken(t));
+    }
+  }
+}
+
+/**
+ * A window that stays open is never asked at startup again, so a conversation started over a
+ * tunnel would sit behind a number in the status bar when its owner sits back down at this
+ * machine. Each one is announced once, and only while someone is here to read it: a notification
+ * shown to an empty chair has gone by the time they are back.
+ */
+async function announceElsewhere(folder: string, shown: readonly TerminalRecord[]): Promise<void> {
+  if (!startupLooked || !cfg('promptOnStartup', true)) {
+    return;
+  }
+  const fresh = unannounced(shown.filter(wouldTick), toldElsewhere);
+  const state = vscode.window.state;
+  if (!fresh.length || !state.focused || state.active === false) {
+    return;
+  }
+  noteTold(fresh);
+  const kinds = new Set(fresh.map((t) => t.window ?? ''));
+  const where = kinds.size === 1 ? openWhere(fresh[0].window) : openWhere(undefined);
+  const pick = await vscode.window.showInformationMessage(
+    `Visual Impression: ${fresh.length} conversation${fresh.length === 1 ? '' : 's'} started elsewhere, ${where}. ` +
+      'Bringing one here opens it a second time -- use one side at a time.',
+    'Restore…',
+    'Not now',
+  );
+  if (pick === 'Restore…') {
+    await restoreTerminals(folder);
+  }
 }
 
 function onClosed(folder: string, term: vscode.Terminal): void {
@@ -818,10 +876,11 @@ function openElsewhereIn(procs: Proc[]): (t: TerminalRecord) => boolean {
 async function offerable(folder: string, handed?: Handed): Promise<TerminalRecord[]> {
   invalidateProcessCache();
   const [openKeys, procs] = await Promise.all([openKeysNow(), listProcesses()]);
+  const ix = readIndex(folder);
   return restorable(
-    readIndex(folder),
+    ix,
     openKeys,
-    liveClaudeSessions(procs),
+    claudesIn(ix, procs),
     shellAliveIn(procs),
     openElsewhereIn(procs),
     busyOf(handed),
@@ -830,6 +889,7 @@ async function offerable(folder: string, handed?: Handed): Promise<TerminalRecor
 
 async function restoreTerminals(folder: string, handed?: Handed): Promise<void> {
   const candidates = await offerable(folder, handed);
+  noteTold(candidates);
 
   if (!candidates.length) {
     void vscode.window.showInformationMessage('Visual Impression: nothing recorded to bring back for this project yet.');
@@ -936,6 +996,16 @@ async function restoreTerminals(folder: string, handed?: Handed): Promise<void> 
     );
   });
   void recordBuiltLayout(folder, opened, orderedRecs, plan);
+  // Said before the built arrangement is written down as the remembered one, which it is next.
+  const loose = withoutArrangement(chosen, tabs);
+  if (loose.length >= 2 && plan.some((w) => w.kind !== 'reuse') && cfg<string>('rememberLayout', 'manual') !== 'off') {
+    const there = loose.some((t) => !t.closedAt);
+    void vscode.window.showInformationMessage(
+      `Visual Impression: no arrangement was remembered for ${loose.length === chosen.length ? 'these' : `${loose.length} of these`}, ` +
+        'so they were grouped by the restoreTerminalsPerTab setting. To keep their tabs and splits next time, run ' +
+        `"Visual Impression: Remember the terminal layout" in ${there ? 'the window that has them open' : 'this window once they are arranged'}.`,
+    );
+  }
   scheduleScan(folder, 4000);
 }
 
@@ -960,7 +1030,8 @@ async function recordBuiltLayout(
     const pid = await pidOf(opened[i]);
     tokens[i] = pid === null ? undefined : (liveKeys.get(opened[i]) ?? keyFor(opened[i], pid));
   }
-  const built = layoutOfPlan(tokens, plan);
+  // `recs` are as they were offered: still open elsewhere means closedAt was null then.
+  const built = layoutOfPlan(ownArrangement(tokens, recs), plan);
   if (!built.length) {
     return;
   }
@@ -1074,6 +1145,8 @@ function iconFor(app: App): string {
 async function offerRestoreOnStartup(folder: string, handed?: Handed): Promise<void> {
   // Counted over what the picker will show: history hidden behind its last row is not announced.
   const offered = splitOffer(await offerable(folder, handed)).shown;
+  noteTold(offered);
+  startupLooked = true;
   const n = offered.filter(wouldTick).length;
   const elsewhere = offered.filter((t) => !t.closedAt && wouldTick(t)).length;
   const shells = offered.length - n;

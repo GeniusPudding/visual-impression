@@ -101,13 +101,23 @@ desktop's window, `open in a remote window now (tunnel)` for another laptop's.
 Conversations closed earlier wait behind the last row, `Show N older
 conversations too…` -- tick it and press Enter to list them as well. It works
 the same in the other direction: back at the desktop, its window offers what
-the laptop opened. A window still running a build older than 0.4.8 does not
+the laptop opened -- and since that window was never closed, it says so by
+itself once you are in front of it again, one notification per conversation
+started elsewhere. A window still running a build older than 0.4.8 does not
 say which kind it is, and its rows read `open in another window now` until
 that window is reloaded.
 
 A conversation still open in the desktop's window is then open twice, there
 and in the laptop's window. Use one at a time: both agents write to the same
 conversation.
+
+Which terminals shared a tab is a separate memory, and one the other window
+has to have read: run **Remember the terminal layout** in the desktop's
+window before leaving (or set `rememberLayout` to `onBlur`). Without it the
+conversations come back grouped by `restoreTerminalsPerTab`, and the restore
+says that it had no arrangement to go by. A restore over the tunnel never
+replaces what was read in the desktop's window while that window still has
+the conversations open.
 
 Verified with a Windows 11 desktop and a macOS laptop (VS Code 1.143,
 November 2026).

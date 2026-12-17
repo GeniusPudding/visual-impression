@@ -202,7 +202,12 @@ function readClaudeSession(proc: Proc): ClaudeSession | null {
  * session each live Claude process has published. A conversation on this list is not one to bring
  * back, wherever it is running.
  */
-export function liveClaudeSessions(procs: readonly Proc[], dir: string = path.join(os.homedir(), '.claude', 'sessions')): Set<string> {
+export function liveClaudeSessions(
+  procs: readonly Proc[],
+  dir: string = path.join(os.homedir(), '.claude', 'sessions'),
+  // A process left behind is not where the conversation is being used: see `resumedSince`.
+  leftBehind: (session: string, pid: number, startedAt: number | undefined) => boolean = () => false,
+): Set<string> {
   const out = new Set<string>();
   let names: string[];
   try {
@@ -219,7 +224,11 @@ export function liveClaudeSessions(procs: readonly Proc[], dir: string = path.jo
     }
     try {
       const rec = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')) as ClaudeSession;
-      if (rec.sessionId && !recordPredates(rec.startedAt, proc.started)) {
+      if (
+        rec.sessionId &&
+        !recordPredates(rec.startedAt, proc.started) &&
+        !leftBehind(rec.sessionId, proc.pid, rec.startedAt)
+      ) {
         out.add(rec.sessionId);
       }
     } catch {
