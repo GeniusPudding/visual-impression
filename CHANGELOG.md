@@ -6,6 +6,15 @@ follows [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.12] - 2026-12-17
+
+### Fixed
+
+- macOS: non-ASCII text in a command line is read as written again. 0.4.11
+  ran `ps` in the C locale to get a start time that reads the same on every
+  call, and there `ps` writes every non-ASCII byte as `M-x`. It now runs in
+  `en_US.UTF-8`, where the start time reads the same and the text is kept.
+
 ## [0.4.11] - 2026-12-17
 
 ### Added

@@ -57,11 +57,12 @@ async function listPosix(): Promise<Proc[]> {
   }
   // -ww because BSD ps truncates the command line to the terminal width, and
   // the end of that line is exactly what is being read: `codex resume <uuid>`.
-  // `lstart` is the only start time BSD ps prints in full; in the C locale and UTC it reads the
-  // same on every call, whatever the user's language or a daylight-saving change in between.
+  // `lstart` is the only start time BSD ps prints in full; in an English locale and UTC it reads
+  // the same on every call, whatever the user's language or a daylight-saving change in between.
+  // Not the C locale: there ps writes every non-ASCII byte of a command line as `M-x`.
   // macOS only: a Linux box that fell back from /proc must not see its shells change start token.
   if (process.platform === 'darwin') {
-    const dated = parsePs(await run('ps', ['-ax', '-ww', '-o', 'pid=,ppid=,lstart=,args='], { LC_ALL: 'C', TZ: 'UTC' }), true);
+    const dated = parsePs(await run('ps', ['-ax', '-ww', '-o', 'pid=,ppid=,lstart=,args='], { LC_ALL: 'en_US.UTF-8', TZ: 'UTC' }), true);
     if (dated.length) {
       return dated;
     }
