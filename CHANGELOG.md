@@ -6,6 +6,29 @@ follows [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.11] - 2026-12-17
+
+### Added
+
+- In a window on the machine itself, the terminal
+  arrangement is now recorded by itself, with no focus move: every scan reads
+  the tabs and pane order VS Code stores in the workspace's `state.vscdb` and
+  matches them to the terminals by shell start time. Splits, joins and panes
+  dragged after a restore are picked up, and tabs keep their on-screen order.
+  The stored file trails the screen by up to a few minutes, so a change made
+  just before closing can be missed -- **Remember the terminal layout** still
+  reads it at once. Remote windows keep the pane walk. On macOS the process
+  table now states when each process started (`ps -o lstart`), which this
+  reading needs and which also tells a reused pid from the shell it replaced.
+
+### Fixed
+
+- A project that was not opened for longer than `historyDays` no longer comes
+  back empty. The window used to be counted from today, so the first scan after
+  reopening such a project dropped every record and **Restore terminals** said
+  there was nothing to bring back. It is now counted from the project's last
+  use (the newest close on record).
+
 ## [0.4.10] - 2026-12-12
 
 ### Fixed

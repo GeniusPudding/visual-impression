@@ -333,6 +333,33 @@ test('store: prunes closed terminals past the window but never open ones', () =>
   assert.deepStrictEqual(ix.terminals.map((t) => t.key), ['b', 'c']);
 });
 
+// 2026-12-11: a project closed on 11-07 and opened again on 12-11 had nothing to bring back. The
+// first scan after opening it counted fourteen days from today and dropped every record.
+test('REGRESSION -- store: a project left alone for a month keeps what was open when it was last used', () => {
+  const ago = (days) => new Date(Date.now() - days * 86400_000).toISOString();
+  const ix = {
+    version: 1, folder: 'D:\\dataset', updatedAt: '',
+    terminals: [
+      { key: 'ancient', closedAt: ago(60) },
+      { key: 'last-a', closedAt: ago(34) },
+      { key: 'last-b', closedAt: ago(34.1) },
+      { key: 'new', closedAt: null },
+    ],
+  };
+  store.pruneHistory(ix, 14);
+  assert.deepStrictEqual(ix.terminals.map((t) => t.key), ['last-a', 'last-b', 'new'],
+    'the window counts back from the last use, so only what was already old then is forgotten');
+
+  // Once the project is in use again, the month-old records age out like any others.
+  ix.terminals.find((t) => t.key === 'new').closedAt = ago(0);
+  store.pruneHistory(ix, 14);
+  assert.deepStrictEqual(ix.terminals.map((t) => t.key), ['new']);
+
+  const open = { version: 1, folder: '/w', updatedAt: '', terminals: [{ key: 'x', closedAt: null }, { key: 'y', closedAt: 'not a date' }] };
+  store.pruneHistory(open, 14);
+  assert.deepStrictEqual(open.terminals.map((t) => t.key), ['x', 'y'], 'nothing has closed: nothing to forget');
+});
+
 const rec = (over) => Object.assign({
   key: 'k', name: 'bash', cwd: '/w', shellPid: 1, app: 'claude', session: null,
   title: null, openedAt: '', lastSeen: '', closedAt: null,
@@ -732,6 +759,23 @@ test('REGRESSION -- parsePs: survives a macOS path with spaces in it', () => {
   const [p] = parsePs(line);
   assert.strictEqual(p.pid, 2201);
   assert.strictEqual(p.commandLine, '/Applications/Visual Studio Code.app/Contents/MacOS/Electron --type=utility');
+});
+
+test('parsePs: an lstart column becomes the start time, and the command line stays whole', () => {
+  const out = [
+    '  842     1 Wed Dec 16 00:17:01 2026 -zsh',
+    '  901   842 Sun Dec  6 23:59:59 2026 /Applications/Visual Studio Code.app/Contents/MacOS/Electron --type=utility',
+    ' 1400   842 Wed Dec 16 00:17:02 2026 codex resume 01a11bd7-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    '    3     2 Wed Dec 16 00:17:02 2026 ',
+  ].join('\n');
+  const procs = parsePs(out, true);
+  assert.deepStrictEqual(procs.map((p) => p.pid), [842, 901, 1400]);
+  assert.strictEqual(procs[0].started, String(Date.UTC(2026, 11, 16, 0, 17, 1) / 1000));
+  assert.strictEqual(procs[1].started, String(Date.UTC(2026, 11, 6, 23, 59, 59) / 1000));
+  assert.strictEqual(procs[1].commandLine, '/Applications/Visual Studio Code.app/Contents/MacOS/Electron --type=utility');
+  assert.strictEqual(procs[2].name, 'codex');
+  // A ps that ignored the column request yields nothing rather than a table with a date for a command.
+  assert.deepStrictEqual(parsePs('  842     1 -zsh\n', true), []);
 });
 
 test('parsePs: skips headers, blank lines and argv-less kernel threads', () => {
@@ -1853,4 +1897,102 @@ test('REGRESSION -- a restore does not write down its own arrangement of what an
   // a window reopened with everything closed records what it built, as before
   const all = recs.map(() => ({ closedAt: closed }));
   assert.deepStrictEqual(store.layoutOfPlan(store.ownArrangement(tokens, all), plan), [['s:codex', 's:agyA'], ['s:agyB', 's:old']]);
+});
+
+// ------------------------------------------------ VS Code's stored layout --
+
+const stored = require(path.join(OUT, 'stored.js'));
+
+const layoutInfo = (tabs) =>
+  JSON.stringify({ tabs: tabs.map((ids) => ({ terminals: ids.map((terminal) => ({ relativeSize: 1, terminal })) })), background: [] });
+
+test('stored layout: tabs and pane order are read from the layoutInfo value', () => {
+  assert.deepStrictEqual(stored.parseStoredLayout(layoutInfo([[5], [12, 11], [7]])), [[5], [12, 11], [7]]);
+  assert.strictEqual(stored.parseStoredLayout('not json'), null);
+  assert.strictEqual(stored.parseStoredLayout('{"tabs":[{"terminals":[{"terminal":"x"}]}]}'), null);
+  assert.strictEqual(stored.parseStoredLayout('{}'), null);
+});
+
+test('stored layout: the n-th lowest id is the n-th oldest shell, whatever order the window lists them in', () => {
+  // Listed in the order a reloaded window announces them (tab by tab), which is not creation order.
+  const open = [
+    { key: 'a', started: '100' },
+    { key: 'd', started: '400' },
+    { key: 'c', started: '300' },
+    { key: 'b', started: '200' },
+  ];
+  // Pane 12 was dragged to the left of pane 11: the stored order is what is on screen.
+  assert.deepStrictEqual(stored.seatStoredLayout([[5], [12, 11], [7]], open), [['a'], ['d', 'c'], ['b']]);
+});
+
+test('stored layout: shells started in the same second (macOS, a restore) are ordered by pid', () => {
+  const open = [
+    { key: 'third', started: '1797380221', pid: 5012 },
+    { key: 'first', started: '1797380221', pid: 5003 },
+    { key: 'second', started: '1797380221', pid: 5007 },
+    { key: 'later', started: '1797380300', pid: 4000 },
+  ];
+  assert.deepStrictEqual(stored.seatStoredLayout([[9, 8], [7, 10]], open), [['third', 'second'], ['first', 'later']]);
+});
+
+test('stored layout: Linux start tokens are ranked by their ticks', () => {
+  const open = [
+    { key: 'late', started: 'boot1+900' },
+    { key: 'early', started: 'boot1+50' },
+  ];
+  assert.deepStrictEqual(stored.seatStoredLayout([[3, 4]], open), [['early', 'late']]);
+});
+
+test('stored layout: no seating when the file cannot be matched to the terminals', () => {
+  const two = [
+    { key: 'a', started: '100' },
+    { key: 'b', started: '200' },
+  ];
+  assert.strictEqual(stored.seatStoredLayout([[1], [2], [3]], two), null, 'a different number of terminals');
+  assert.strictEqual(stored.seatStoredLayout([[1, 2]], [two[0], { key: 'b' }]), null, 'a shell with no start time');
+  assert.strictEqual(stored.seatStoredLayout([[1, 2]], [two[0], { key: 'b', started: '100' }]), null, 'two shells started together');
+  assert.strictEqual(
+    stored.seatStoredLayout([[1, 2]], [{ key: 'a', started: '100', pid: 7 }, { key: 'b', started: '100', pid: 7 }]),
+    null,
+    'the same pid twice',
+  );
+  assert.strictEqual(stored.seatStoredLayout([[1, 1]], two), null, 'an id named twice');
+  assert.strictEqual(stored.seatStoredLayout([], []), null);
+});
+
+test('stored layout: a file written before the last terminal change is not trusted', () => {
+  assert.strictEqual(stored.isSettled(10_000, 9_000), false);
+  assert.strictEqual(stored.isSettled(9_000 + stored.SETTLE_MS, 9_000), true);
+  assert.strictEqual(stored.isSettled(5_000, 9_000), false);
+});
+
+test('stored layout: the state file is read from disk, and a missing one reads as nothing', (t) => {
+  let sqlite;
+  try {
+    sqlite = require('node:sqlite');
+  } catch {
+    t.skip('this Node has no built-in SQLite');
+    return;
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vi-stored-'));
+  try {
+    const storage = path.join(dir, 'ws1', 'geniuspudding.visual-impression');
+    fs.mkdirSync(storage, { recursive: true });
+    const file = stored.stateDbBeside(storage);
+    assert.strictEqual(file, path.join(dir, 'ws1', 'state.vscdb'));
+    assert.strictEqual(stored.readStoredLayout(file), null);
+    const db = new sqlite.DatabaseSync(file);
+    db.exec('CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)');
+    db.prepare('INSERT INTO ItemTable VALUES (?, ?)').run('other', 'x');
+    db.close();
+    assert.strictEqual(stored.readStoredLayout(file), null, 'no layout entry yet');
+    const db2 = new sqlite.DatabaseSync(file);
+    db2.prepare('INSERT INTO ItemTable VALUES (?, ?)').run(stored.LAYOUT_KEY, layoutInfo([[1, 2]]));
+    db2.close();
+    const got = stored.readStoredLayout(file);
+    assert.deepStrictEqual(stored.parseStoredLayout(got.raw), [[1, 2]]);
+    assert.ok(got.writtenMs > 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

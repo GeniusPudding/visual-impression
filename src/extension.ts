@@ -41,6 +41,7 @@ import {
   withoutArrangement,
 } from './store';
 import { PaneProbe, autoReadVerdict, probeGroups, sameTerminals } from './layout';
+import { isSettled, parseStoredLayout, readStoredLayout, seatStoredLayout, stateDbBeside } from './stored';
 import {
   HandoffRequest,
   PENDING_HANDOFF_KEY,
@@ -74,6 +75,10 @@ const ownedKeys = new Set<string>();
 /** Terminals currently executing a command, reported by shell integration. */
 const executingTerminals = new WeakSet<vscode.Terminal>();
 let timer: NodeJS.Timeout | undefined;
+/** VS Code's own state file for this workspace, where the window is on this machine. */
+let stateDb: string | undefined;
+/** When a terminal of this window last opened or closed: a state file older than that describes other panes. */
+let terminalsChangedAt = Date.now();
 let scanning = false;
 /** Commands seen before the terminal had a record; the next scan attaches them. */
 const pendingCommand = new Map<string, { cmd: string; at: string }>();
@@ -111,6 +116,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   setStateDir(cfg('stateDirectory', ''));
   migrateLegacyIndex(folder);
+  stateDb = context.storageUri && !vscode.env.remoteName ? stateDbBeside(context.storageUri.fsPath) : undefined;
   // Before anything here writes to the index: when the window before this one went away.
   previousEnd = lastActivity(readIndex(folder));
   context.subscriptions.push(
@@ -142,7 +148,10 @@ export function activate(context: vscode.ExtensionContext): void {
     // rather than at the next poll. The event fires for `active` as well as `focused`, which is
     // what catches a window that stayed in front of an empty chair.
     vscode.window.onDidChangeWindowState((st) => st.focused && st.active !== false && scheduleScan(folder, 500)),
-    vscode.window.onDidOpenTerminal(() => scheduleScan(folder, 2500)),
+    vscode.window.onDidOpenTerminal(() => {
+      terminalsChangedAt = Date.now();
+      scheduleScan(folder, 2500);
+    }),
     vscode.window.onDidCloseTerminal((t) => onClosed(folder, t)),
     vscode.window.onDidChangeActiveTerminal(() => scheduleScan(folder, 1500)),
     vscode.window.onDidStartTerminalShellExecution((e) => {
@@ -519,6 +528,7 @@ async function scan(folder: string): Promise<void> {
     }
     const procs = await listProcesses();
     const rollouts = listRollouts();
+    const storedTabs = snapshot.length === terminals.length ? storedLayoutNow(snapshot) : null;
 
     // Synchronous read-modify-write commit.
     const ix = readIndex(folder);
@@ -607,6 +617,11 @@ async function scan(folder: string): Promise<void> {
     if (ix.layout?.tabs.length) {
       ix.layout.tabs = resolveLayoutTabs(ix.layout.tabs, ix.terminals);
     }
+    if (storedTabs) {
+      const read = resolveLayoutTabs(storedTabs, ix.terminals);
+      const known = knownLayoutTokens(ix.terminals);
+      ix.layout = { tabs: mergeLayout(read, ix.layout?.tabs ?? [], known), at: now };
+    }
 
     // Close records no longer on screen -- except records another tool owns
     // (`source: 'hub'`) or shells still alive in another open window.
@@ -631,6 +646,23 @@ async function scan(folder: string): Promise<void> {
   } finally {
     scanning = false;
   }
+}
+
+/**
+ * The arrangement as VS Code itself last stored it, seated on this window's terminals -- or null
+ * when the file is missing, older than the last terminal to open or close, or cannot be matched
+ * to them (see stored.ts). No focus moves, so every scan may ask.
+ */
+function storedLayoutNow(open: readonly { key: string; started: string | undefined; pid: number }[]): string[][] | null {
+  if (!stateDb || cfg<string>('rememberLayout', 'manual') === 'off') {
+    return null;
+  }
+  const stored = readStoredLayout(stateDb);
+  if (!stored || !isSettled(stored.writtenMs, terminalsChangedAt)) {
+    return null;
+  }
+  const tabs = parseStoredLayout(stored.raw);
+  return tabs && seatStoredLayout(tabs, open);
 }
 
 /**
@@ -735,6 +767,7 @@ async function announceElsewhere(folder: string, shown: readonly TerminalRecord[
 
 function onClosed(folder: string, term: vscode.Terminal): void {
   executingTerminals.delete(term);
+  terminalsChangedAt = Date.now();
   const key = liveKeys.get(term);
   if (!key) {
     return;

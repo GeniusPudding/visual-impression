@@ -171,8 +171,19 @@ export function writeIndex(ix: WorkspaceIndex): void {
   fs.renameSync(tmp, file);
 }
 
+/**
+ * Forget terminals that closed more than `days` before the project was last used -- not before
+ * today. Counting from today emptied a project on the very scan that reopened it: one left alone
+ * for a month had every record past the window, so the picker had nothing to bring back and the
+ * saved layout pointed at records that were gone (MandpopDataset, closed 2026-11-07, opened
+ * 2026-12-11). The newest close in the index is when the project was last used.
+ */
 export function pruneHistory(ix: WorkspaceIndex, days: number): void {
-  const cutoff = Date.now() - days * 86400_000;
+  const closes = ix.terminals.map((t) => (t.closedAt ? Date.parse(t.closedAt) : NaN)).filter((at) => !Number.isNaN(at));
+  if (!closes.length) {
+    return;
+  }
+  const cutoff = Math.max(...closes) - days * 86400_000;
   ix.terminals = ix.terminals.filter((t) => {
     if (!t.closedAt) {
       return true;

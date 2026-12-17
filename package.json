@@ -2,7 +2,7 @@
   "name": "visual-impression",
   "displayName": "Visual Impression",
   "description": "Restore the AI coding conversation that was running in each terminal, per project. Works locally, over Remote SSH and over VS Code Tunnels.",
-  "version": "0.4.10",
+  "version": "0.4.11",
   "publisher": "geniuspudding",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -95,7 +95,7 @@
         "visualImpression.historyDays": {
           "type": "number",
           "default": 14,
-          "description": "Forget terminals that closed more than this many days ago."
+          "description": "Forget terminals that closed more than this many days before the project was last used."
         },
         "visualImpression.showPreviews": {
           "type": "boolean",

@@ -4,8 +4,9 @@
 // has no group, and the arrangement VS Code stores for itself -- the
 // `terminal.integrated.layoutInfo` entry in the workspace's state.vscdb --
 // identifies each pane by a persistent process id the extension API never
-// hands out, so even reading that file would not say which pane held which
-// conversation.
+// hands out. stored.ts reads it where shell start times can rank those ids
+// (a local window on Windows or Linux); everywhere else the walk below is
+// the only reading.
 //
 // What does work: `workbench.action.terminal.focusNextPane` moves focus to
 // the next pane of the active terminal's tab and wraps at the end, and

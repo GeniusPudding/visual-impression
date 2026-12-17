@@ -248,10 +248,10 @@ window.
 |---|---|---|
 | `visualImpression.promptOnStartup` | `true` | offer to restore when a project with history is opened |
 | `visualImpression.scanIntervalSeconds` | `45` | how often to re-check which agent each terminal is running |
-| `visualImpression.historyDays` | `14` | forget terminals closed longer ago than this |
+| `visualImpression.historyDays` | `14` | forget terminals that closed more than this many days before the project was last used |
 | `visualImpression.showPreviews` | `true` | show a line of each conversation, read from the agent's transcript; off for a shared screen |
 | `visualImpression.stateDirectory` | `~/.visual-impression` | where the per-project index is kept |
-| `visualImpression.rememberLayout` | `manual` | when to read which terminals share a tab: `manual` (on command only), `onBlur` (also by itself; focus ends in a terminal), `off` |
+| `visualImpression.rememberLayout` | `manual` | when to walk the panes to read which terminals share a tab: `manual` (on command only), `onBlur` (also by itself; focus ends in a terminal), `off` (never, and VS Code's stored arrangement is not read either) |
 | `visualImpression.rememberLayoutAfterSeconds` | `20` | in `onBlur` mode, how long the window must have been out of focus before a reading starts |
 | `visualImpression.restoreTerminalsPerTab` | `3` | how many new terminals to place side by side as splits in one tab; `1` = a tab each; a list such as `[2, 1, 3]` gives each tab its own count |
 | `visualImpression.reuseRevivedTerminals` | `true` | resume into a terminal VS Code revived rather than opening another |
@@ -333,6 +333,18 @@ A walk that ran by itself while you were in another application would leave
 your next keystrokes in a shell. So, by default, **the arrangement is read
 only when you ask**:
 
+- In a window on the machine itself the arrangement is
+  also recorded by itself with no walk and no focus move: each scan reads the
+  tabs and pane order VS Code stores in the workspace's `state.vscdb` and
+  matches its persistent process ids to the terminals by shell start time
+  (the n-th lowest id is the n-th oldest shell; shells started in the same
+  second, as macOS reports them, are ordered by pid). VS Code writes that file
+  when idle, so it can trail the screen by a few minutes; a reading older
+  than the last terminal to open or close is ignored. It needs a VS Code
+  whose Node has built-in SQLite (22.5 or later), is skipped when terminals
+  sit in the editor area, and does not exist for remote windows -- those rely
+  on the walk below. Checked against real state files on Windows; macOS and Linux are
+  covered by fixture tests only.
 - **Visual Impression: Remember the terminal layout** walks the panes now and
   reports what it saw (`remembered 3 tabs (2 + 1 + 3 panes)`). Run it before
   closing a project whose arrangement you want back. Focus ends up in the
@@ -410,8 +422,9 @@ restored plain terminal has its last command typed into it and **not** run
   `Terminal` exposes no group, so an extension cannot see which terminals share
   a tab. VS Code keeps that arrangement itself, in
   `terminal.integrated.layoutInfo`, keyed by a persistent process id the
-  extension API never hands out -- so even reading it would not map back to a
-  record. Instead of fighting this, a restore resumes into the terminals VS
+  extension API never hands out. Where shell start times are known the ids
+  can be ranked against them (see *Reading the arrangement* below);
+  elsewhere reading it does not map back to a record. So a restore resumes into the terminals VS
   Code has already revived, which are by definition sitting in the original
   arrangement. Which pane ends up with which conversation may differ; the
   arrangement survives.

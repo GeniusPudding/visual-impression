@@ -17,7 +17,7 @@ export interface Proc {
   /**
    * When the process started, as an opaque token that differs between two
    * processes given the same pid. Undefined where the table does not say
-   * (macOS `ps`), and then a pid has to stand on its own.
+   * (a `ps` without `lstart`), and then a pid has to stand on its own.
    */
   started?: string;
 }
@@ -57,6 +57,15 @@ async function listPosix(): Promise<Proc[]> {
   }
   // -ww because BSD ps truncates the command line to the terminal width, and
   // the end of that line is exactly what is being read: `codex resume <uuid>`.
+  // `lstart` is the only start time BSD ps prints in full; in the C locale and UTC it reads the
+  // same on every call, whatever the user's language or a daylight-saving change in between.
+  // macOS only: a Linux box that fell back from /proc must not see its shells change start token.
+  if (process.platform === 'darwin') {
+    const dated = parsePs(await run('ps', ['-ax', '-ww', '-o', 'pid=,ppid=,lstart=,args='], { LC_ALL: 'C', TZ: 'UTC' }), true);
+    if (dated.length) {
+      return dated;
+    }
+  }
   let out = await run('ps', ['-ax', '-ww', '-o', 'pid=,ppid=,args=']);
   if (!out.trim()) {
     // Not every ps accepts a repeated -w. A truncated command line still
@@ -127,15 +136,22 @@ export function readProcTable(root: string): Proc[] {
  * path, and those contain spaces -- /Applications/Visual Studio
  * Code.app/Contents/MacOS/Electron -- so a four-column split cannot be
  * unambiguously parsed. The name is taken from argv[0] instead.
+ *
+ * `withStart` is for output that has an `lstart` column (`Wed Dec 16 00:17:01 2026`, read as
+ * UTC) between ppid and args; the start is then seconds since the epoch.
  */
-export function parsePs(stdout: string): Proc[] {
+export function parsePs(stdout: string, withStart = false): Proc[] {
   const procs: Proc[] = [];
+  const row = withStart
+    ? /^\s*(\d+)\s+(\d+)\s+\w{3}\s+(\w{3}\s+\d+\s+\d\d:\d\d:\d\d\s+\d{4})\s+(.*)$/
+    : /^\s*(\d+)\s+(\d+)\s+()(.*)$/;
   for (const line of stdout.split('\n')) {
-    const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+    const m = row.exec(line);
     if (!m) {
       continue;
     }
-    const commandLine = m[3].trim();
+    const at = withStart ? Date.parse(`${m[3]} UTC`) : NaN;
+    const commandLine = m[4].trim();
     if (!commandLine) {
       continue; // a kernel thread has no argv
     }
@@ -144,6 +160,7 @@ export function parsePs(stdout: string): Proc[] {
       ppid: Number(m[2]),
       name: argv0Name(commandLine),
       commandLine,
+      ...(Number.isNaN(at) ? {} : { started: String(at / 1000) }),
     });
   }
   return procs;
@@ -285,9 +302,10 @@ export function isShellAlive(procs: Proc[], shellPid: number | null, shellStarte
   return KNOWN_SHELL.test(proc.name.replace(/^-/, ''));
 }
 
-function run(file: string, args: string[]): Promise<string> {
+function run(file: string, args: string[], env?: Record<string, string>): Promise<string> {
   return new Promise((resolve) => {
-    execFile(file, args, { maxBuffer: 32 * 1024 * 1024, windowsHide: true }, (err, stdout) => {
+    const options = { maxBuffer: 32 * 1024 * 1024, windowsHide: true, ...(env ? { env: { ...process.env, ...env } } : {}) };
+    execFile(file, args, options, (err, stdout) => {
       resolve(err ? '' : stdout);
     });
   });
